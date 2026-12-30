@@ -23,10 +23,11 @@ Each one can be checked with a test.
 - **C6.** When the page is reloaded, then the chat that was open is open again. The open chat is in the page address as `#12`, so the browser's Back button and two tabs with different chats also work.
 - **C7.** When someone renames a chat, then the new title is saved and shown in the sidebar. Spaces around it are removed. Cancelling changes nothing.
 - **C8.** When someone deletes a chat and confirms, then the chat and its messages are removed from the database and the sidebar. If it was the open chat, the page goes to an empty new chat. Cancelling changes nothing.
-- **C9.** When the server stops and starts again with the same database file, then all chats are still there. `DB_PATH` sets the file, and the default is `data/nova.db` in the project folder, which git ignores.
+- **C9.** When the server stops and starts again with the same database file, then all chats are still there. `DB_PATH` sets the file, and the default is `data/nova.db` in the project folder.
 - **C10.** When the container is replaced by a new one, then all chats are still there, because the file is on a named Docker volume. `scripts/verify` checks this with two containers, one after the other.
 - **C11.** When Enter is held down, then only the first press sends. The repeats send nothing, add no line break and show no error. Shift+Enter still adds lines while held.
 - **C12.** `CLAUDE.md` describes the chat page, the history, where the data is and how it could be lost.
+- **C13.** When there are database files in the project folder, then Git doesn't offer to add them and the Docker image doesn't contain them. This covers the whole `data/` folder, and any file ending in `.db`, `.db-wal`, `.db-shm` or `.db-journal` in any folder. `.gitignore` and `.dockerignore` both list them, and the `Dockerfile` copies only named files. `scripts/verify` proves it with made-up database files: it creates them before the build, fails if Git tracks or would add any database file, fails if the built image contains one, and removes only its own files at the end.
 
 ## Edge cases
 - **E1.** The chat doesn't exist, for example because another tab deleted it: opening, renaming, deleting or sending to it gets status 404 with an error. A refused send keeps the text in the box. An address with an unknown chat shows the error and an empty new chat.
@@ -46,6 +47,7 @@ The earlier rules for `POST /api/chat` stay: 400 for a blank or invalid message,
 - Real AI answers. The fixed reply stays, made only by `reply(message)` in `app.js`
 - Undo for a deleted chat, export or backup
 - Live updates between tabs. Another tab shows changes after a reload
+- Keeping a database out of Git if `DB_PATH` puts it in the project under another ending, such as `.sqlite`
 - Moving chats between `npm start` and Docker. Each has its own database
 
 ## Existing tests
@@ -56,4 +58,4 @@ All in `app.test.js`. No check is removed or made weaker.
 - The `startApp` helper can take a store. The `openPage` helper gets the extra browser objects the page now uses, waits for the first load, and counts requests from then on.
 
 ## Sensitive
-Yes. It adds a database and stores what people write, which can be personal. It also changes `CLAUDE.md`, `Dockerfile`, `compose.yaml` and `scripts/verify`, which are part of how the project is checked and run.
+Yes. It adds a database and stores what people write, which can be personal. It also changes `CLAUDE.md`, `.dockerignore`, `Dockerfile`, `compose.yaml` and `scripts/verify`, which are part of how the project is checked and run.
