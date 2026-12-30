@@ -70,6 +70,8 @@ const page = `<!doctype html>
       // The open chat, as text from the address. Empty for a new chat that isn't saved yet.
       let openId = '';
       let loading = false;
+      // The open chat exists but couldn't be loaded, so its messages aren't shown.
+      let failed = false;
       // Goes up each time a chat is loaded, so an answer that arrives later can tell.
       let view = 0;
       // Goes up only when the person opens a chat, not when the page loads one again by itself.
@@ -148,6 +150,7 @@ const page = `<!doctype html>
         ]);
         if (current !== view) return;
         loading = false;
+        failed = Boolean(opened.error) && !opened.missing;
         if (opened.missing) {
           openId = '';
           history.replaceState(null, '', location.pathname);
@@ -187,6 +190,11 @@ const page = `<!doctype html>
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
         if (send.disabled || loading) return;
+        // Sending now would show only the new message, as if the older ones were lost.
+        if (failed) {
+          error.textContent = "This chat didn't load, so nothing was sent. Click it in the list to try again.";
+          return;
+        }
         error.textContent = '';
         send.disabled = true;
         // Read-only while waiting, so nothing typed meanwhile is lost when the box is emptied.
