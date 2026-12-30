@@ -12,6 +12,10 @@ set -e
 cd "$(dirname "$0")/.."
 
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-nova-verify}"
+# Never the real Ollama. Inside a container this is the container itself, where only the fake
+# one from fake-ollama.js can run.
+export OLLAMA_URL=http://127.0.0.1:11434
+export OLLAMA_MODEL= OLLAMA_NUM_CTX=
 
 # The clean-up deletes the project's volumes, so it must never run on a real project.
 check_project_name() {
@@ -121,6 +125,24 @@ echo "::sdlc::step tests"
 # The image has no test files, so the repo is mounted read-only.
 docker compose run --rm -T --volume "$PWD:/app:ro" web npm test
 
+echo "::sdlc::step settings"
+check_settings() { # docker compose config, the lines it must have
+  local config=$1 setting
+  shift
+  for setting in "$@"; do
+    case "$config" in
+      *"$setting"*) ;;
+      *) echo "Error: the container does not get '$setting' from compose.yaml"; return 1 ;;
+    esac
+  done
+}
+# Without these variables and without a private .env file, as on a new computer.
+config=$(env -u OLLAMA_URL -u OLLAMA_MODEL -u OLLAMA_NUM_CTX docker compose --env-file /dev/null config)
+check_settings "$config" 'OLLAMA_URL: http://host.docker.internal:11434' 'OLLAMA_MODEL: ""' 'OLLAMA_NUM_CTX: ""'
+config=$(OLLAMA_URL=http://other:1 OLLAMA_MODEL=other OLLAMA_NUM_CTX=4096 docker compose config)
+check_settings "$config" 'OLLAMA_URL: http://other:1' 'OLLAMA_MODEL: other' 'OLLAMA_NUM_CTX: "4096"'
+echo "The container gets the settings, and finds Ollama on the Mac by default"
+
 echo "::sdlc::step image"
 # Starts the server from the image alone, to catch files missing from the Dockerfile.
 docker compose run --rm -T web sh -c '
@@ -151,8 +173,10 @@ echo "No database files in Git or in the image"
 
 echo "::sdlc::step history"
 # Saves a chat in one container and looks for it in a new one. Only the volume is shared.
+# The fake Ollama isn't in the image, so its file is mounted.
 request_in_new_container() {
-  docker compose run --rm -T web sh -c '
+  docker compose run --rm -T --volume "$PWD/fake-ollama.js:/fake/fake-ollama.mjs:ro" web sh -c '
+    node /fake/fake-ollama.mjs 11434 >/dev/null &
     node server.js >/dev/null &
     for _ in 1 2 3 4 5 6 7 8 9 10; do
       sleep 1
@@ -169,4 +193,11 @@ chats=$(request_in_new_container http://127.0.0.1:3000/api/chats)
 case "$chats" in
   *"$chat"*) echo "The chat is still there in a new container" ;;
   *) echo "Error: the chat is missing in a new container: $chats"; exit 1 ;;
+esac
+# It is the newest, so it comes first in the list.
+id=$(echo "$chats" | sed 's/^{"chats":\[{"id":\([0-9]*\).*/\1/')
+messages=$(request_in_new_container "http://127.0.0.1:3000/api/chats/$id")
+case "$messages" in
+  *"$chat"*"This answer is made up."*) echo "So is the answer from the fake Ollama" ;;
+  *) echo "Error: the answer from the fake Ollama is missing: $messages"; exit 1 ;;
 esac

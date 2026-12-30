@@ -1,6 +1,6 @@
 FROM node:26-alpine
 WORKDIR /app
-COPY package.json app.js server.js store.js ./
+COPY package.json app.js ollama.js server.js store.js ./
 # The database lives here, on a volume, so it must belong to the user that runs Nova.
 RUN mkdir /data && chown node:node /data
 ENV HOST=0.0.0.0 PORT=3000 DB_PATH=/data/nova.db

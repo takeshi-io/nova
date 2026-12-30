@@ -4,6 +4,7 @@ import { openStore } from './store.js';
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TITLE_LENGTH = 100;
+const MAX_ANSWER_ID_LENGTH = 100;
 const LOCAL_NAMES = ['localhost', '127.0.0.1', '[::1]'];
 
 const page = `<!doctype html>
@@ -32,7 +33,8 @@ const page = `<!doctype html>
       #messages li.you { align-self: flex-end; background: Highlight; color: HighlightText; }
       #messages li.nova { align-self: flex-start; }
       #error { margin: 0; color: light-dark(#b00020, #ff8a80); }
-      #error:empty { display: none; }
+      #note { margin: 0; }
+      #error:empty, #note:empty { display: none; }
       form { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; }
       label { grid-column: 1 / -1; }
       textarea, button { padding: 0.5rem 0.75rem; font: inherit; }
@@ -52,10 +54,12 @@ const page = `<!doctype html>
     <main>
       <ul id="messages" aria-label="Messages" aria-live="polite"></ul>
       <p id="error" role="alert"></p>
+      <p id="note" role="status"></p>
       <form id="chat">
         <label for="message">Your message</label>
         <textarea id="message" rows="2" autofocus></textarea>
         <button id="send">Send</button>
+        <button id="stop" type="button" hidden>Stop</button>
       </form>
     </main>
     <script>
@@ -63,7 +67,9 @@ const page = `<!doctype html>
       const box = document.getElementById('message');
       const send = document.getElementById('send');
       const list = document.getElementById('messages');
+      const stop = document.getElementById('stop');
       const error = document.getElementById('error');
+      const note = document.getElementById('note');
       const chatList = document.getElementById('chats');
 
       let chats = [];
@@ -76,6 +82,8 @@ const page = `<!doctype html>
       let view = 0;
       // Goes up only when the person opens a chat, not when the page loads one again by itself.
       let timesOpened = 0;
+      // The message that is being answered and the text so far. null when there is none.
+      let pending = null;
 
       // textContent keeps any HTML in a message as plain text.
       function show(sender, text) {
@@ -83,6 +91,36 @@ const page = `<!doctype html>
         item.className = sender;
         item.textContent = text;
         list.append(item);
+        return item;
+      }
+
+      // A new chat has no id yet. It is still the same one until the person opens a chat.
+      function pendingIsHere() {
+        if (!pending || pending.chatId !== openId) return false;
+        return openId !== '' || pending.opened === timesOpened;
+      }
+
+      function showPending() {
+        pending.items = [show('you', pending.message), show('nova', pending.text || '…')];
+      }
+
+      // Adds a new piece. When another chat is shown, the item isn't on the page any more.
+      function addText(text) {
+        const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+        pending.text += text;
+        pending.items[1].textContent = pending.text;
+        if (atEnd) list.scrollTop = list.scrollHeight;
+      }
+
+      // While an answer is on its way, the box is empty and read-only. So when the text comes back
+      // after a problem, it doesn't overwrite anything.
+      function setWaiting(waiting) {
+        send.disabled = waiting;
+        send.hidden = waiting;
+        stop.hidden = !waiting;
+        box.readOnly = waiting;
+        // Screen readers wait until the answer has ended.
+        list.setAttribute('aria-busy', String(waiting));
       }
 
       function button(symbol, name, onClick) {
@@ -130,11 +168,44 @@ const page = `<!doctype html>
         }
       }
 
+      // Sends a message. Calls onText for each piece of the answer, and returns the last line.
+      async function ask(data, onText) {
+        try {
+          const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data),
+          });
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let rest = '';
+          let last = {};
+          for (let done = false; !done;) {
+            const part = await reader.read();
+            done = part.done;
+            rest += decoder.decode(part.value, { stream: !done });
+            const lines = rest.split('\\n');
+            // The last line may still be incomplete.
+            rest = done ? '' : lines.pop();
+            for (const line of lines) {
+              if (line === '') continue;
+              last = JSON.parse(line);
+              if (last.text) onText(last.text);
+            }
+          }
+          if (last.error || last.chat || last.stopped) return last;
+        } catch {
+          // The same as an answer without its last line: the connection broke.
+        }
+        return { error: "Nova can't be reached. Try again." };
+      }
+
       // For when the person opens a chat. The page also calls load by itself, and that must not
       // clear an error: it stays until the person does something next.
       function openChat() {
         timesOpened += 1;
         error.textContent = '';
+        note.textContent = '';
         return load();
       }
 
@@ -161,6 +232,7 @@ const page = `<!doctype html>
         showChats();
         list.replaceChildren();
         for (const { sender, text } of opened.messages ?? []) show(sender, text);
+        if (!failed && pendingIsHere()) showPending();
         list.scrollTop = list.scrollHeight;
         box.focus();
       }
@@ -196,35 +268,49 @@ const page = `<!doctype html>
           return;
         }
         error.textContent = '';
-        send.disabled = true;
-        // Read-only while waiting, so nothing typed meanwhile is lost when the box is emptied.
-        box.readOnly = true;
+        note.textContent = '';
         const message = box.value;
         const current = view;
         const before = timesOpened;
         const isNew = !openId;
-        const answer = await call('POST', '/api/chat', { message, chatId: openId ? Number(openId) : null });
-        send.disabled = false;
-        box.readOnly = false;
-        if (answer.error) {
-          error.textContent = answer.error;
+        pending = { id: crypto.randomUUID(), message, text: '', chatId: openId, opened: before, items: [] };
+        box.value = '';
+        setWaiting(true);
+        showPending();
+        list.scrollTop = list.scrollHeight;
+        box.focus();
+        const answer = await ask({ message, chatId: openId ? Number(openId) : null, answerId: pending.id }, addText);
+        const { items } = pending;
+        pending = null;
+        setWaiting(false);
+        if (answer.error || answer.stopped) {
+          for (const item of items) item.remove();
+          box.value = message;
+          if (answer.error) error.textContent = answer.error;
         } else {
-          box.value = '';
           // The page loaded a chat meanwhile. The message is saved in the chat it was sent to.
           if (current !== view) {
             // The person is still in the new chat, which only now has an id.
             if (isNew && before === timesOpened) history.replaceState(null, '', '#' + answer.chat.id);
-            return load();
+            await load();
+          } else {
+            openId = String(answer.chat.id);
+            history.replaceState(null, '', '#' + openId);
+            chats = [answer.chat, ...chats.filter((chat) => chat.id !== answer.chat.id)];
+            showChats();
+            items[1].textContent = answer.reply;
           }
-          openId = String(answer.chat.id);
-          history.replaceState(null, '', '#' + openId);
-          chats = [answer.chat, ...chats.filter((chat) => chat.id !== answer.chat.id)];
-          showChats();
-          show('you', message);
-          show('nova', answer.reply);
-          list.scrollTop = list.scrollHeight;
+          if (answer.end === 'length' && String(answer.chat.id) === openId) {
+            note.textContent = 'This answer was cut off because it reached the maximum length.';
+          }
         }
         box.focus();
+      });
+
+      stop.addEventListener('click', async () => {
+        if (!pending) return;
+        const answer = await call('POST', '/api/chat/stop', { answerId: pending.id });
+        if (answer.error) error.textContent = answer.error;
       });
 
       document.getElementById('new').addEventListener('click', () => {
@@ -255,14 +341,22 @@ const routes = {
   '/health': ['application/json', JSON.stringify({ status: 'ok' })],
 };
 
-// The only place that makes replies. Swap this for the real AI. It may be async.
-function reply(message) {
-  return "I can't answer questions yet, but your message arrived.";
-}
-
 function sendJson(res, status, data, headers = {}) {
   res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
   res.end(JSON.stringify(data));
+}
+
+// An answer is sent as one JSON object per line. The status goes out with the first line.
+function sendLine(res, data) {
+  if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+  res.write(`${JSON.stringify(data)}\n`);
+}
+
+// The end of any request. After the first line of an answer, it becomes the last line.
+function finish(res, status, data) {
+  if (!res.headersSent) return sendJson(res, status, data);
+  sendLine(res, data);
+  res.end();
 }
 
 // Returns null when the body is too big. The rest is still read, but thrown away:
@@ -292,16 +386,22 @@ function refuseMethod(res, allow) {
 }
 
 function refuseMissing(res) {
-  sendJson(res, 404, { error: 'That chat no longer exists.' });
+  finish(res, 404, { error: 'That chat no longer exists.' });
 }
 
-async function chat(req, res, store) {
+const isAnswerId = (id) => typeof id === 'string' && id !== '' && id.length <= MAX_ANSWER_ID_LENGTH;
+
+function refuseAnswerId(res) {
+  sendJson(res, 400, { error: `The "answerId" must be a new text of 1 to ${MAX_ANSWER_ID_LENGTH} characters.` });
+}
+
+async function chat(req, res, { store, answer, running, stopping }) {
   if (req.method !== 'POST') return refuseMethod(res, 'POST');
   const tooLong = { error: 'That message is too long. The limit is 4,000 characters.' };
   const body = await readBody(req);
   if (body === null) return sendJson(res, 413, tooLong);
 
-  const { message, chatId = null } = parseJson(body) ?? {};
+  const { message, chatId = null, answerId } = parseJson(body) ?? {};
   if (typeof message !== 'string') {
     return sendJson(res, 400, { error: 'Send JSON with a "message" text.' });
   }
@@ -311,10 +411,50 @@ async function chat(req, res, store) {
     return sendJson(res, 400, { error: 'The "chatId" must be a positive whole number.' });
   }
 
-  const answer = await reply(message);
-  const saved = store.add(chatId, message, answer);
+  if (answerId !== undefined && (!isAnswerId(answerId) || running.has(answerId))) return refuseAnswerId(res);
+
+  const earlier = chatId === null ? [] : store.get(chatId)?.messages;
+  if (!earlier) return refuseMissing(res);
+
+  const stop = new AbortController();
+  // The page was closed or reloaded. After a finished answer this does nothing.
+  res.on('close', () => stop.abort());
+  if (answerId !== undefined) running.set(answerId, stop);
+  const signal = AbortSignal.any([stop.signal, stopping]);
+  let reply = '';
+  let end = 'stopped';
+  try {
+    for await (const part of answer([...earlier, { sender: 'you', text: message }], signal)) {
+      if (part.end) end = part.end;
+      else {
+        reply += part.text;
+        sendLine(res, { text: part.text });
+      }
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      // Without a status it is a bug, not one of the known problems.
+      if (!error.status) throw error;
+      if (error.reason) console.error(`Ollama: ${error.reason}`);
+      return finish(res, error.status, { error: error.message });
+    }
+  } finally {
+    running.delete(answerId);
+  }
+  // Stopped before the first text, so there is nothing to save.
+  if (reply === '') return sendJson(res, 200, { stopped: true });
+  const saved = store.add(chatId, message, reply);
   if (!saved) return refuseMissing(res);
-  sendJson(res, 200, { reply: answer, chat: saved });
+  finish(res, 200, { reply, chat: saved, end });
+}
+
+async function stopAnswer(req, res, { running }) {
+  if (req.method !== 'POST') return refuseMethod(res, 'POST');
+  const { answerId } = parseJson(await readBody(req)) ?? {};
+  if (!isAnswerId(answerId)) return refuseAnswerId(res);
+  const stop = running.get(answerId);
+  stop?.abort();
+  sendJson(res, 200, { stopped: Boolean(stop) });
 }
 
 async function rename(req, res, store, id) {
@@ -352,9 +492,11 @@ function isFromNova({ headers: { host = '', origin } }) {
   return origin === undefined || origin.replace(/^https?:\/\//, '') === host;
 }
 
-async function api(req, res, store, path) {
+async function api(req, res, nova, path) {
+  const { store } = nova;
   if (!isFromNova(req)) return sendJson(res, 403, { error: 'Open Nova on this computer to use it.' });
-  if (path === '/api/chat') return chat(req, res, store);
+  if (path === '/api/chat') return chat(req, res, nova);
+  if (path === '/api/chat/stop') return stopAnswer(req, res, nova);
   if (path === '/api/chats') {
     if (req.method !== 'GET') return refuseMethod(res, 'GET');
     return sendJson(res, 200, { chats: store.list() });
@@ -365,15 +507,21 @@ async function api(req, res, store, path) {
   sendJson(res, 404, { error: 'Not found' });
 }
 
-export function createApp(store = openStore(':memory:')) {
+// answer(messages, signal) makes the answers, like the one from createAnswerer in ollama.js. There
+// is no default, so the tests can't reach the real Ollama by accident. When the stopping signal is
+// aborted, every running answer ends as if the person had stopped it.
+export function createApp(store = openStore(':memory:'), answer, stopping = new AbortController().signal) {
+  // The answers being written, by answerId.
+  const running = new Map();
+  const nova = { store, answer, running, stopping };
   return createServer((req, res) => {
     const path = req.url.split('?')[0];
     if (path.startsWith('/api/')) {
-      api(req, res, store, path).catch((error) => {
+      api(req, res, nova, path).catch((error) => {
         // Reading fails when the sender disconnects. Close only that connection.
-        if (!req.complete || res.headersSent) return res.destroy();
+        if (!req.complete) return res.destroy();
         console.error(error);
-        sendJson(res, 500, { error: "Nova couldn't read or save your chats. Try again." });
+        finish(res, 500, { error: "Nova couldn't read or save your chats. Try again." });
       });
       return;
     }
