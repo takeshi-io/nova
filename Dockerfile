@@ -1,6 +1,6 @@
 FROM node:26-alpine
 WORKDIR /app
-COPY package.json app.js server.js ./
+COPY package.json app.js server.js store.js ./
 ENV HOST=0.0.0.0 PORT=3000
 USER node
 EXPOSE 3000
