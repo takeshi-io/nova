@@ -16,9 +16,11 @@
 The blocker is solved: the sdlc plugin now accepts several reasons for changed tests, when each is listed with the changes it covers. After the second review, steps 10 to 14 were added to the plan:
 
 - Step 10: an empty `DB_PATH` uses the default location.
+- Steps 11 to 13: `scripts/verify` refuses other project names and a fixed volume name. Its new `clean-up` check failed first without the protections: with the name `nova` it reached `docker compose down --volumes`, on the stand-in for `docker`. That is the one code failure on record.
+- Step 14: `CLAUDE.md`.
 
 ## Next
-`sdlc verify`, the second review, then the pull request.
+`sdlc verify`, the review, then the pull request.
 
 ## Small assumptions
 - The buttons beside each chat are the symbols ✎ and ✕, named "Rename ..." and "Delete ..." for screen readers and on hover.

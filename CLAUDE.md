@@ -9,7 +9,7 @@ A local chatbot that answers questions about your own documents. So far it has a
 - `/api/` refuses requests that come from other websites or use another host name, so they can't read or change the chats.
 
 ## Data
-- Everything is in one SQLite file, set by `DB_PATH`. With `npm start` it is `data/nova.db`. In Docker it is `/data/nova.db`, on the `data` volume.
+- Everything is in one SQLite file, set by `DB_PATH`. With `npm start` it is `data/nova.db`. In Docker it is `/data/nova.db`, on the `data` volume. An empty `DB_PATH` counts as not set.
 - The two don't share chats.
 - Rebuilding the container keeps the chats. `docker compose down --volumes` deletes all of them, and there is no backup.
 - Git and the Docker image leave out `data/` and files ending in `.db`, `.db-wal`, `.db-shm` or `.db-journal`. Keep one of these endings when you change `DB_PATH`.
@@ -33,4 +33,5 @@ A local chatbot that answers questions about your own documents. So far it has a
 - ES modules and Node built-ins only. There are no npm dependencies.
 - Add every new runtime file to the `COPY` line in `Dockerfile`.
 - Tests listen on port 0, so they never clash. They use a database in memory or in a temporary folder, never the real one.
+- `scripts/verify` deletes its Compose project's volumes at the end, so it only accepts project names ending in `-verify`. Never give the chat volume in `compose.yaml` a fixed `name:`, or the checks would share it with the real project.
 - Commit subjects are one short sentence starting with a verb, like "Add minimal Nova web server".

@@ -12,4 +12,5 @@ services:
       - data:/data
 
 volumes:
+  # No fixed "name:" here. scripts/verify would share the volume and delete the real chats.
   data:
