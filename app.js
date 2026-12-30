@@ -9,9 +9,32 @@ const page = `<!doctype html>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Nova</title>
+    <style>
+      :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+      * { box-sizing: border-box; }
+      body { display: flex; flex-direction: column; gap: 0.75rem; height: 100dvh; max-width: 42rem; margin: 0 auto; padding: 1rem; }
+      h1 { margin: 0; font-size: 1.25rem; }
+      ul { flex: 1; display: flex; flex-direction: column; gap: 0.5rem; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+      li { max-width: 80%; padding: 0.5rem 0.75rem; border: 1px solid GrayText; border-radius: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+      li.you { align-self: flex-end; background: Highlight; color: HighlightText; }
+      li.nova { align-self: flex-start; }
+      #error { margin: 0; color: light-dark(#b00020, #ff8a80); }
+      #error:empty { display: none; }
+      form { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; }
+      label { grid-column: 1 / -1; }
+      textarea, button { padding: 0.5rem 0.75rem; font: inherit; }
+      textarea { resize: vertical; }
+    </style>
   </head>
   <body>
     <h1>Nova</h1>
+    <ul id="messages" aria-label="Messages" aria-live="polite"></ul>
+    <p id="error" role="alert"></p>
+    <form id="chat">
+      <label for="message">Your message</label>
+      <textarea id="message" rows="2" autofocus></textarea>
+      <button id="send">Send</button>
+    </form>
   </body>
 </html>
 `;

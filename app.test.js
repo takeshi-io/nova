@@ -126,3 +126,14 @@ test('keeps running when a sender disconnects halfway', async (t) => {
   const res = await postChat(base, JSON.stringify({ message: 'Hello' }));
   assert.equal(res.status, 200);
 });
+
+test('serves the chat page', async (t) => {
+  const base = await startApp(t);
+
+  const html = await (await fetch(base)).text();
+  assert.match(html, /<h1>Nova<\/h1>/);
+  assert.match(html, /<ul id="messages"[^>]*><\/ul>/);
+  assert.match(html, /<label for="message">[^<]+<\/label>/);
+  assert.match(html, /<textarea id="message"[^>]*><\/textarea>/);
+  assert.match(html, /<button id="send"[^>]*>Send<\/button>/);
+});
