@@ -20,7 +20,7 @@ The blocker is solved: the sdlc plugin now accepts several reasons for changed t
 - Step 14: `CLAUDE.md`.
 
 ## Next
-`sdlc verify`, the review, then the pull request.
+`sdlc verify` passes. Next is the review, then the pull request.
 
 ## Small assumptions
 - The buttons beside each chat are the symbols ✎ and ✕, named "Rename ..." and "Delete ..." for screen readers and on hover.
