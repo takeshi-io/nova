@@ -729,6 +729,7 @@ test('serves the chat page', async (t) => {
   assert.match(html, /<label for="message">[^<]+<\/label>/);
   assert.match(html, /<textarea id="message"[^>]*><\/textarea>/);
   assert.match(html, /<button id="send"[^>]*>Send<\/button>/);
+  assert.match(html, /<button id="stop" type="button" hidden>Stop<\/button>/);
 });
 
 // Runs the served page's script against a small stand-in for the browser's page objects.
@@ -744,15 +745,23 @@ async function openPage(t, { base, hash = '' } = {}) {
     value: '',
     children: [],
     listeners: {},
-    append(...items) { this.children.push(...items); },
-    replaceChildren(...items) { this.children.splice(0, Infinity, ...items); },
+    append(...items) {
+      for (const item of items) item.remove = () => { this.children = this.children.filter((other) => other !== item); };
+      this.children.push(...items);
+    },
+    replaceChildren(...items) {
+      this.children = [];
+      this.append(...items);
+    },
     setAttribute(name, value) { this[name] = value; },
     addEventListener(type, listener) { this.listeners[type] = listener; },
     focus() {},
   });
   const elements = {};
   for (const [, id] of html.matchAll(/ id="([^"]+)"/g)) elements[id] = element();
-  const { chat, message, messages, send, error, chats } = elements;
+  const { chat, message, messages, send, stop, error, note, chats } = elements;
+  // The page hides it at first.
+  stop.hidden = true;
   const location = { pathname: '/', hash };
   const setAddress = (state, title, url) => { location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; };
   const windowListeners = {};
@@ -763,12 +772,16 @@ async function openPage(t, { base, hash = '' } = {}) {
     location,
     message,
     send,
+    stop,
     error,
+    note,
+    messages,
     sent: null,
     requests: 0,
     fetch: (path, options) => fetch(base + path, options),
     list: () => messages.children.map((item) => item.textContent),
-    items: messages.children,
+    get items() { return messages.children; },
+    pressStop: () => stop.listeners.click(),
     // The open chat has a star.
     sidebar: () => chats.children.map(({ children: [link] }) => (
       link.textContent + (link['aria-current'] === 'page' ? ' *' : '')
@@ -810,6 +823,8 @@ async function openPage(t, { base, hash = '' } = {}) {
     addEventListener(type, listener) { windowListeners[type] = listener; },
     prompt(question, value) { page.asked.push(value); return page.typedName; },
     confirm(question) { page.asked.push(question); return page.confirmed; },
+    crypto,
+    TextDecoder,
     document: { getElementById: (id) => elements[id] ?? null, createElement: element },
     fetch: (...args) => {
       page.requests += 1;
@@ -1354,4 +1369,290 @@ test('sending still works when only the list of chats fails to load', async (t) 
   await page.submit('More');
   assert.equal(page.error.textContent, '');
   assert.deepEqual(page.list(), ['First', fakeReply, 'More', fakeReply]);
+});
+
+async function openPageWithAnswer(t) {
+  const { answer, asked } = controlledAnswer();
+  const base = await startApp(t, undefined, answer);
+  const page = await openPage(t, { base });
+  // Sends a message, and returns the answer once the model was asked.
+  page.start = async (text) => {
+    const count = asked.length;
+    const sending = page.submit(text);
+    await until(() => asked.length > count);
+    return { ...asked[count], sending };
+  };
+  page.finish = async (text, reply = `${text}!`) => {
+    const { write, end, sending } = await page.start(text);
+    write(reply);
+    end();
+    await sending;
+  };
+  page.shows = (...texts) => until(() => page.list().join('|') === texts.join('|'));
+  return page;
+}
+
+test('the page shows an answer while it is being written', async (t) => {
+  const page = await openPageWithAnswer(t);
+
+  const { write, end, sending } = await page.start('Hello');
+  // The message is there at once, and dots until the first text.
+  assert.deepEqual(page.list(), ['Hello', '…']);
+  assert.deepEqual(page.items.map((item) => item.className), ['you', 'nova']);
+  assert.equal(page.message.value, '');
+  assert.equal(page.message.readOnly, true);
+  assert.equal(page.messages['aria-busy'], 'true');
+  write('Once ');
+  await page.shows('Hello', 'Once ');
+  write('upon');
+  await page.shows('Hello', 'Once upon');
+  assert.deepEqual(page.sidebar(), []);
+
+  end();
+  await sending;
+  assert.deepEqual(page.list(), ['Hello', 'Once upon']);
+  assert.deepEqual(page.sidebar(), ['Hello *']);
+  assert.equal(page.message.readOnly, false);
+  assert.equal(page.messages['aria-busy'], 'false');
+  assert.equal(page.error.textContent, '');
+  assert.equal(page.note.textContent, '');
+});
+
+test('Stop takes the place of Send and keeps what was written', async (t) => {
+  const page = await openPageWithAnswer(t);
+  const buttons = () => [page.send.hidden, page.stop.hidden];
+
+  const { write, signal, sending } = await page.start('Hello');
+  assert.deepEqual(buttons(), [true, false]);
+  write('Once');
+  await page.shows('Hello', 'Once');
+  await page.pressStop();
+  await sending;
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(buttons(), [false, true]);
+  assert.deepEqual(page.list(), ['Hello', 'Once']);
+  assert.equal(page.error.textContent, '');
+  assert.equal(page.message.value, '');
+  const { messages } = await (await fetch(`${page.base}/api/chats/1`)).json();
+  assert.deepEqual(messages.map(({ text }) => text), ['Hello', 'Once']);
+});
+
+test('Stop before the first text gives the message back', async (t) => {
+  const page = await openPageWithAnswer(t);
+
+  const { sending } = await page.start(' Hello\n');
+  await page.pressStop();
+  await sending;
+  assert.deepEqual(page.list(), []);
+  assert.equal(page.message.value, ' Hello\n');
+  assert.equal(page.message.readOnly, false);
+  assert.equal(page.error.textContent, '');
+  assert.equal(page.location.hash, '');
+  assert.deepEqual(await listChats(page.base), []);
+});
+
+test('Stop does not hide an error about something else', async (t) => {
+  const page = await openPageWithAnswer(t);
+  await page.finish('First');
+  const { sending } = await page.start('More');
+  page.typedName = ' ';
+  await page.rename('First');
+  await page.pressStop();
+  await sending;
+  assert.match(page.error.textContent, /Write a name/);
+  assert.equal(page.message.value, 'More');
+});
+
+test('the page says why there is no answer and gives the message back', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const page = await openPageWithAnswer(t);
+  await page.finish('First');
+
+  for (const text of ['', 'Half']) {
+    const { write, fail, sending } = await page.start('More');
+    if (text) write(text);
+    if (text) await page.shows('First', 'First!', 'More', text);
+    fail(problem(504, 'It took too long.'));
+    await sending;
+    assert.equal(page.error.textContent, 'It took too long.');
+    assert.equal(page.message.value, 'More');
+    assert.deepEqual(page.list(), ['First', 'First!']);
+    assert.equal(page.send.hidden, false);
+  }
+  await page.finish('More');
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.list(), ['First', 'First!', 'More', 'More!']);
+});
+
+test('the page gives the message back when the connection breaks', async (t) => {
+  const page = await openPage(t);
+  const sendParts = (...parts) => async () => new Response(new ReadableStream({
+    start(controller) {
+      for (const part of parts) controller.enqueue(new TextEncoder().encode(part));
+      controller.close();
+    },
+  }));
+  for (const parts of [['{"text":"Half"}\n'], ['{"text":"Half"}\n{"rep'], ['']]) {
+    page.fetch = sendParts(...parts);
+    await page.submit('Hello');
+    assert.match(page.error.textContent, /reach/);
+    assert.equal(page.message.value, 'Hello');
+    assert.deepEqual(page.list(), []);
+  }
+});
+
+test('the page keeps text whole that arrives in odd pieces', async (t) => {
+  const page = await openPage(t);
+  const lines = '{"text":"Grüße 語😀"}\n{"reply":"Grüße 語😀","chat":{"id":1,"title":"Hello"},"end":"done"}\n';
+  page.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      for (const byte of new TextEncoder().encode(lines)) controller.enqueue(new Uint8Array([byte]));
+      controller.close();
+    },
+  }));
+  await page.submit('Hello');
+  assert.deepEqual(page.list(), ['Hello', 'Grüße 語😀']);
+});
+
+test('the page says when an answer was cut off', async (t) => {
+  const page = await openPageWithAnswer(t);
+  let { write, end, sending } = await page.start('First');
+  write('Once upon');
+  end('length');
+  await sending;
+  assert.match(page.note.textContent, /cut off.*maximum length/);
+  assert.equal(page.error.textContent, '');
+
+  // It goes away with the next message, and with opening a chat.
+  ({ write, end, sending } = await page.start('More'));
+  assert.equal(page.note.textContent, '');
+  write('Once upon');
+  end('length');
+  await sending;
+  assert.match(page.note.textContent, /cut off/);
+  await page.newChat();
+  assert.equal(page.note.textContent, '');
+
+  // In another chat it would be about the wrong answer.
+  ({ write, end, sending } = await page.start('Second'));
+  write('Once upon');
+  await page.open('First');
+  end('length');
+  await sending;
+  assert.equal(page.note.textContent, '');
+});
+
+test('an answer goes on while another chat is open, and is shown again on coming back', async (t) => {
+  const page = await openPageWithAnswer(t);
+  await page.finish('First');
+  await page.newChat();
+  await page.finish('Second');
+
+  const { write, end, sending } = await page.start('More');
+  write('One');
+  await page.shows('Second', 'Second!', 'More', 'One');
+  await page.open('First');
+  assert.deepEqual(page.list(), ['First', 'First!']);
+  write(' two');
+  await pause(50);
+  assert.deepEqual(page.list(), ['First', 'First!']);
+  // One answer at a time, so it can still be stopped from here.
+  assert.equal(page.stop.hidden, false);
+
+  await page.open('Second');
+  assert.deepEqual(page.list(), ['Second', 'Second!', 'More', 'One two']);
+  write(' three');
+  await page.shows('Second', 'Second!', 'More', 'One two three');
+  // Renaming loads the chat again.
+  page.typedName = 'Plans';
+  await page.rename('First');
+  assert.deepEqual(page.list(), ['Second', 'Second!', 'More', 'One two three']);
+  end();
+  await sending;
+  assert.deepEqual(page.list(), ['Second', 'Second!', 'More', 'One two three']);
+  assert.deepEqual(page.sidebar(), ['Second *', 'Plans']);
+});
+
+test('the first answer of a new chat stays when another chat is renamed', async (t) => {
+  const page = await openPageWithAnswer(t);
+  await page.finish('First');
+  await page.newChat();
+
+  const { write, end, sending } = await page.start('Second');
+  write('One');
+  await page.shows('Second', 'One');
+  page.typedName = 'Plans';
+  await page.rename('First');
+  assert.deepEqual(page.list(), ['Second', 'One']);
+  write(' two');
+  await page.shows('Second', 'One two');
+
+  // Another new chat is not the one that the answer belongs to.
+  await page.newChat();
+  assert.deepEqual(page.list(), []);
+  end();
+  await sending;
+  assert.deepEqual(page.list(), []);
+  assert.deepEqual(page.sidebar(), ['Second', 'Plans']);
+});
+
+test('a problem while another chat is open leaves that chat alone', async (t) => {
+  const page = await openPageWithAnswer(t);
+  await page.finish('First');
+  await page.newChat();
+  await page.finish('Second');
+
+  const { write, fail, sending } = await page.start('More');
+  write('Half');
+  await page.open('First');
+  fail(problem(504, 'It took too long.'));
+  await sending;
+  assert.deepEqual(page.list(), ['First', 'First!']);
+  assert.equal(page.error.textContent, 'It took too long.');
+  assert.equal(page.message.value, 'More');
+  await page.open('Second');
+  assert.deepEqual(page.list(), ['Second', 'Second!']);
+});
+
+test('deleting a chat while its answer is being written gives the message back', async (t) => {
+  const page = await openPageWithAnswer(t);
+  await page.finish('First');
+  const { write, end, sending } = await page.start('More');
+  write('Half');
+  page.confirmed = true;
+  await page.remove('First');
+  assert.deepEqual(page.list(), []);
+  end();
+  await sending;
+  assert.match(page.error.textContent, /no longer exists/);
+  assert.equal(page.message.value, 'More');
+  assert.deepEqual(page.list(), []);
+  assert.deepEqual(page.sidebar(), []);
+});
+
+test('the page shows HTML as plain text while it is being written', async (t) => {
+  const page = await openPageWithAnswer(t);
+  const html = '<img src=x onerror="alert(1)">';
+  const { write, end, sending } = await page.start('Hello');
+  write(html);
+  await page.shows('Hello', html);
+  for (const item of page.items) assert.equal(item.innerHTML, undefined);
+  end();
+  await sending;
+});
+
+test('the page scrolls along, unless the person has scrolled up', async (t) => {
+  const page = await openPageWithAnswer(t);
+  const { write, end, sending } = await page.start('Hello');
+  Object.assign(page.messages, { scrollHeight: 1000, clientHeight: 300, scrollTop: 690 });
+  write('One');
+  await page.shows('Hello', 'One');
+  assert.equal(page.messages.scrollTop, 1000);
+
+  page.messages.scrollTop = 400;
+  write(' two');
+  await page.shows('Hello', 'One two');
+  end();
+  await sending;
+  assert.equal(page.messages.scrollTop, 400);
 });

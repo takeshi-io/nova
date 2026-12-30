@@ -33,7 +33,8 @@ const page = `<!doctype html>
       #messages li.you { align-self: flex-end; background: Highlight; color: HighlightText; }
       #messages li.nova { align-self: flex-start; }
       #error { margin: 0; color: light-dark(#b00020, #ff8a80); }
-      #error:empty { display: none; }
+      #note { margin: 0; }
+      #error:empty, #note:empty { display: none; }
       form { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; }
       label { grid-column: 1 / -1; }
       textarea, button { padding: 0.5rem 0.75rem; font: inherit; }
@@ -53,10 +54,12 @@ const page = `<!doctype html>
     <main>
       <ul id="messages" aria-label="Messages" aria-live="polite"></ul>
       <p id="error" role="alert"></p>
+      <p id="note" role="status"></p>
       <form id="chat">
         <label for="message">Your message</label>
         <textarea id="message" rows="2" autofocus></textarea>
         <button id="send">Send</button>
+        <button id="stop" type="button" hidden>Stop</button>
       </form>
     </main>
     <script>
@@ -64,7 +67,9 @@ const page = `<!doctype html>
       const box = document.getElementById('message');
       const send = document.getElementById('send');
       const list = document.getElementById('messages');
+      const stop = document.getElementById('stop');
       const error = document.getElementById('error');
+      const note = document.getElementById('note');
       const chatList = document.getElementById('chats');
 
       let chats = [];
@@ -77,6 +82,8 @@ const page = `<!doctype html>
       let view = 0;
       // Goes up only when the person opens a chat, not when the page loads one again by itself.
       let timesOpened = 0;
+      // The message that is being answered and the text so far. null when there is none.
+      let pending = null;
 
       // textContent keeps any HTML in a message as plain text.
       function show(sender, text) {
@@ -84,6 +91,36 @@ const page = `<!doctype html>
         item.className = sender;
         item.textContent = text;
         list.append(item);
+        return item;
+      }
+
+      // A new chat has no id yet. It is still the same one until the person opens a chat.
+      function pendingIsHere() {
+        if (!pending || pending.chatId !== openId) return false;
+        return openId !== '' || pending.opened === timesOpened;
+      }
+
+      function showPending() {
+        pending.items = [show('you', pending.message), show('nova', pending.text || '…')];
+      }
+
+      // Adds a new piece. When another chat is shown, the item isn't on the page any more.
+      function addText(text) {
+        const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+        pending.text += text;
+        pending.items[1].textContent = pending.text;
+        if (atEnd) list.scrollTop = list.scrollHeight;
+      }
+
+      // While an answer is on its way, the box is empty and read-only. So when the text comes back
+      // after a problem, it doesn't overwrite anything.
+      function setWaiting(waiting) {
+        send.disabled = waiting;
+        send.hidden = waiting;
+        stop.hidden = !waiting;
+        box.readOnly = waiting;
+        // Screen readers wait until the answer has ended.
+        list.setAttribute('aria-busy', String(waiting));
       }
 
       function button(symbol, name, onClick) {
@@ -131,11 +168,44 @@ const page = `<!doctype html>
         }
       }
 
+      // Sends a message. Calls onText for each piece of the answer, and returns the last line.
+      async function ask(data, onText) {
+        try {
+          const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data),
+          });
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let rest = '';
+          let last = {};
+          for (let done = false; !done;) {
+            const part = await reader.read();
+            done = part.done;
+            rest += decoder.decode(part.value, { stream: !done });
+            const lines = rest.split('\\n');
+            // The last line may still be incomplete.
+            rest = done ? '' : lines.pop();
+            for (const line of lines) {
+              if (line === '') continue;
+              last = JSON.parse(line);
+              if (last.text) onText(last.text);
+            }
+          }
+          if (last.error || last.chat || last.stopped) return last;
+        } catch {
+          // The same as an answer without its last line: the connection broke.
+        }
+        return { error: "Nova can't be reached. Try again." };
+      }
+
       // For when the person opens a chat. The page also calls load by itself, and that must not
       // clear an error: it stays until the person does something next.
       function openChat() {
         timesOpened += 1;
         error.textContent = '';
+        note.textContent = '';
         return load();
       }
 
@@ -162,6 +232,7 @@ const page = `<!doctype html>
         showChats();
         list.replaceChildren();
         for (const { sender, text } of opened.messages ?? []) show(sender, text);
+        if (!failed && pendingIsHere()) showPending();
         list.scrollTop = list.scrollHeight;
         box.focus();
       }
@@ -197,35 +268,49 @@ const page = `<!doctype html>
           return;
         }
         error.textContent = '';
-        send.disabled = true;
-        // Read-only while waiting, so nothing typed meanwhile is lost when the box is emptied.
-        box.readOnly = true;
+        note.textContent = '';
         const message = box.value;
         const current = view;
         const before = timesOpened;
         const isNew = !openId;
-        const answer = await call('POST', '/api/chat', { message, chatId: openId ? Number(openId) : null });
-        send.disabled = false;
-        box.readOnly = false;
-        if (answer.error) {
-          error.textContent = answer.error;
+        pending = { id: crypto.randomUUID(), message, text: '', chatId: openId, opened: before, items: [] };
+        box.value = '';
+        setWaiting(true);
+        showPending();
+        list.scrollTop = list.scrollHeight;
+        box.focus();
+        const answer = await ask({ message, chatId: openId ? Number(openId) : null, answerId: pending.id }, addText);
+        const { items } = pending;
+        pending = null;
+        setWaiting(false);
+        if (answer.error || answer.stopped) {
+          for (const item of items) item.remove();
+          box.value = message;
+          if (answer.error) error.textContent = answer.error;
         } else {
-          box.value = '';
           // The page loaded a chat meanwhile. The message is saved in the chat it was sent to.
           if (current !== view) {
             // The person is still in the new chat, which only now has an id.
             if (isNew && before === timesOpened) history.replaceState(null, '', '#' + answer.chat.id);
-            return load();
+            await load();
+          } else {
+            openId = String(answer.chat.id);
+            history.replaceState(null, '', '#' + openId);
+            chats = [answer.chat, ...chats.filter((chat) => chat.id !== answer.chat.id)];
+            showChats();
+            items[1].textContent = answer.reply;
           }
-          openId = String(answer.chat.id);
-          history.replaceState(null, '', '#' + openId);
-          chats = [answer.chat, ...chats.filter((chat) => chat.id !== answer.chat.id)];
-          showChats();
-          show('you', message);
-          show('nova', answer.reply);
-          list.scrollTop = list.scrollHeight;
+          if (answer.end === 'length' && String(answer.chat.id) === openId) {
+            note.textContent = 'This answer was cut off because it reached the maximum length.';
+          }
         }
         box.focus();
+      });
+
+      stop.addEventListener('click', async () => {
+        if (!pending) return;
+        const answer = await call('POST', '/api/chat/stop', { answerId: pending.id });
+        if (answer.error) error.textContent = answer.error;
       });
 
       document.getElementById('new').addEventListener('click', () => {
