@@ -1,0 +1,9 @@
+name: nova
+
+services:
+  web:
+    build: .
+    init: true
+    ports:
+      # Localhost only. Set NOVA_PORT to use a different host port.
+      - "127.0.0.1:${NOVA_PORT:-47820}:3000"
