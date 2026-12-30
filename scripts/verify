@@ -1,0 +1,35 @@
+#!/bin/bash
+# Checks this project the same way every time: build, tests, and the built image.
+# Run it with "sdlc verify", or directly. Needs Docker.
+#
+# Lines starting with "::sdlc::" tell the plugin where it is:
+#   ::sdlc::setup       getting ready. Docker, port, network and disk errors here are setup
+#                       problems. Anything else counts as a code failure.
+#   ::sdlc::step NAME   a check. A failure here counts as a code failure.
+#
+# Rules: publish no ports, and clean up only this run's own Compose project.
+set -e
+cd "$(dirname "$0")/.."
+
+export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-nova-verify}"
+trap 'docker compose down --volumes --remove-orphans' EXIT
+
+echo "::sdlc::setup"
+docker compose build
+
+# "docker compose run" does not publish the ports in compose.yaml.
+echo "::sdlc::step tests"
+# The image has no test files, so the repo is mounted read-only.
+docker compose run --rm -T --volume "$PWD:/app:ro" web npm test
+
+echo "::sdlc::step image"
+# Starts the server from the image alone, to catch files missing from the Dockerfile.
+docker compose run --rm -T web sh -c '
+  node server.js &
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    wget -qO- http://127.0.0.1:3000/health && exit 0
+  done
+  echo "Error: /health did not answer within 10 seconds"
+  exit 1
+'

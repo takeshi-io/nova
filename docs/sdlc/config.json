@@ -1,0 +1,17 @@
+{
+  "productionBranch": "main",
+  "baseBranch": "dev",
+  "selfMerge": true,
+  "verify": "scripts/verify",
+  "docker": {
+    "project": "nova",
+    "ports": [
+      47820
+    ]
+  },
+  "sensitive": {
+    "paths": [],
+    "content": []
+  },
+  "deployCommands": []
+}
