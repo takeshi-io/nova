@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { request } from 'node:http';
 import { connect } from 'node:net';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createApp } from './app.js';
+import { openStore } from './store.js';
 
 test('serves the Nova page and the health check', async (t) => {
   // Port 0 lets the OS pick a free port, so tests never clash.
@@ -23,8 +25,8 @@ test('serves the Nova page and the health check', async (t) => {
 
 const fixedReply = "I can't answer questions yet, but your message arrived.";
 
-async function startApp(t) {
-  const server = createApp().listen(0, '127.0.0.1');
+async function startApp(t, store) {
+  const server = createApp(store).listen(0, '127.0.0.1');
   t.after(() => {
     server.close();
     // Without this, a request that never gets an answer would hang the test run.
@@ -48,7 +50,7 @@ test('answers a chat message with the fixed reply', async (t) => {
   const res = await postChat(base, JSON.stringify({ message: 'Hello' }));
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('content-type'), 'application/json');
-  assert.deepEqual(await res.json(), { reply: fixedReply });
+  assert.deepEqual(await res.json(), { reply: fixedReply, chat: { id: 1, title: 'Hello' } });
 });
 
 test('only accepts POST on the chat route', async (t) => {
@@ -126,6 +128,172 @@ test('keeps running when a sender disconnects halfway', async (t) => {
 
   const res = await postChat(base, JSON.stringify({ message: 'Hello' }));
   assert.equal(res.status, 200);
+});
+
+function send(base, method, path, data) {
+  return fetch(base + path, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+}
+
+async function say(base, message, chatId) {
+  return (await (await send(base, 'POST', '/api/chat', { message, chatId })).json()).chat;
+}
+
+const listChats = async (base) => (await (await fetch(`${base}/api/chats`)).json()).chats;
+
+test('saves chats, lists them newest first and opens one', async (t) => {
+  const base = await startApp(t);
+  assert.deepEqual(await listChats(base), []);
+
+  const first = await say(base, 'First');
+  const second = await say(base, 'Second', null);
+  assert.deepEqual(await listChats(base), [second, first]);
+
+  assert.deepEqual(await say(base, 'More', first.id), first);
+  assert.deepEqual(await listChats(base), [first, second]);
+
+  const res = await fetch(`${base}/api/chats/${first.id}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    ...first,
+    messages: [
+      { sender: 'you', text: 'First' },
+      { sender: 'nova', text: fixedReply },
+      { sender: 'you', text: 'More' },
+      { sender: 'nova', text: fixedReply },
+    ],
+  });
+});
+
+test('renames a chat', async (t) => {
+  const base = await startApp(t);
+  const { id } = await say(base, 'Hello');
+
+  const res = await send(base, 'PATCH', `/api/chats/${id}`, { title: '  Plans  ' });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id, title: 'Plans' });
+  assert.deepEqual(await listChats(base), [{ id, title: 'Plans' }]);
+});
+
+test('refuses a bad chat name and keeps the old one', async (t) => {
+  const base = await startApp(t);
+  const { id } = await say(base, 'Hello');
+  const rename = (data) => send(base, 'PATCH', `/api/chats/${id}`, data);
+
+  for (const data of [{ title: '' }, { title: ' \n ' }, { title: 5 }, { title: null }, {}, [], null, undefined]) {
+    await assertRefused(await rename(data), 400, /./);
+  }
+  await assertRefused(await rename({ title: 'a'.repeat(101) }), 413, /100/);
+  await assertRefused(await rename({ title: 'a'.repeat(70_000) }), 413, /100/);
+  assert.deepEqual(await listChats(base), [{ id, title: 'Hello' }]);
+
+  // Counted after trimming, and an emoji counts as one.
+  assert.equal((await rename({ title: ` ${'a'.repeat(100)} ` })).status, 200);
+  assert.equal((await rename({ title: '😀'.repeat(100) })).status, 200);
+});
+
+test('deletes a chat', async (t) => {
+  const base = await startApp(t);
+  const kept = await say(base, 'Kept');
+  const { id } = await say(base, 'Gone');
+
+  const res = await send(base, 'DELETE', `/api/chats/${id}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id });
+  assert.deepEqual(await listChats(base), [kept]);
+});
+
+test('says so when a chat does not exist', async (t) => {
+  const base = await startApp(t);
+  const missing = /no longer exists/;
+
+  for (const id of ['5', '0', '-1', '1.5', 'abc', '', '9'.repeat(400), '1/2']) {
+    await assertRefused(await fetch(`${base}/api/chats/${id}`), 404, missing);
+  }
+  await assertRefused(await send(base, 'PATCH', '/api/chats/5', { title: 'Plans' }), 404, missing);
+  await assertRefused(await send(base, 'DELETE', '/api/chats/5'), 404, missing);
+  await assertRefused(await send(base, 'POST', '/api/chat', { message: 'Hello', chatId: 5 }), 404, missing);
+  assert.deepEqual(await listChats(base), []);
+});
+
+test('refuses a chat id that is not a positive whole number', async (t) => {
+  const base = await startApp(t);
+
+  for (const chatId of [0, -1, 1.5, '1', '', true, [], {}]) {
+    const res = await send(base, 'POST', '/api/chat', { message: 'Hello', chatId });
+    await assertRefused(res, 400, /./);
+  }
+  assert.deepEqual(await listChats(base), []);
+});
+
+test('names the allowed methods on the saved chat routes', async (t) => {
+  const base = await startApp(t);
+
+  for (const [path, method, allow] of [
+    ['/api/chats', 'POST', 'GET'],
+    ['/api/chats', 'DELETE', 'GET'],
+    ['/api/chats/1', 'POST', 'GET, PATCH, DELETE'],
+    ['/api/chats/1', 'PUT', 'GET, PATCH, DELETE'],
+  ]) {
+    const res = await fetch(base + path, { method });
+    assert.equal(res.headers.get('allow'), allow);
+    await assertRefused(res, 405, /./);
+  }
+});
+
+test('answers with an error when the database fails, and keeps running', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const store = openStore(':memory:');
+  const base = await startApp(t, store);
+  store.close();
+
+  await assertRefused(await fetch(`${base}/api/chats`), 500, /./);
+  await assertRefused(await fetch(`${base}/api/chats/1`), 500, /./);
+  await assertRefused(await send(base, 'POST', '/api/chat', { message: 'Hello' }), 500, /./);
+  assert.equal(logged.mock.callCount(), 3);
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+});
+
+// fetch doesn't let a test choose the Host header.
+async function statusFor(base, path, headers, method = 'GET') {
+  const req = request(base + path, { method, headers });
+  req.end();
+  const [res] = await once(req, 'response');
+  res.resume();
+  return res.statusCode;
+}
+
+test('refuses requests that come from other websites', async (t) => {
+  const base = await startApp(t);
+  const { host } = new URL(base);
+
+  for (const headers of [
+    { Host: 'evil.example' },
+    { Host: `evil.example:${new URL(base).port}` },
+    { Host: 'localhost.evil.example' },
+    { Host: 'evil.example', Origin: 'http://evil.example' },
+    { Host: host, Origin: 'http://evil.example' },
+    { Host: host, Origin: 'http://127.0.0.1:1' },
+    { Host: host, Origin: 'null' },
+  ]) {
+    assert.equal(await statusFor(base, '/api/chats', headers), 403);
+    assert.equal(await statusFor(base, '/api/chats/1', headers, 'DELETE'), 403);
+    assert.equal(await statusFor(base, '/api/chat', headers, 'POST'), 403);
+  }
+  for (const headers of [
+    { Host: host },
+    { Host: host, Origin: base },
+    { Host: 'localhost' },
+    { Host: 'localhost:47820', Origin: 'http://localhost:47820' },
+    { Host: '[::1]:47820' },
+  ]) {
+    assert.equal(await statusFor(base, '/api/chats', headers), 200);
+  }
+  // The container's health check may use any name.
+  assert.equal(await statusFor(base, '/health', { Host: 'evil.example' }), 200);
 });
 
 test('serves the chat page', async (t) => {

@@ -1,7 +1,10 @@
 import { createServer } from 'node:http';
+import { openStore } from './store.js';
 
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_TITLE_LENGTH = 100;
+const LOCAL_NAMES = ['localhost', '127.0.0.1', '[::1]'];
 
 const page = `<!doctype html>
 <html lang="en">
@@ -125,38 +128,103 @@ async function readBody(req) {
   return size <= MAX_BODY_BYTES ? Buffer.concat(chunks).toString() : null;
 }
 
-function parseMessage(body) {
+// Returns undefined when the body isn't valid JSON.
+function parseJson(body) {
   try {
-    return JSON.parse(body)?.message;
+    return JSON.parse(body);
   } catch {
     return undefined;
   }
 }
 
-async function chat(req, res) {
-  if (req.method !== 'POST') {
-    return sendJson(res, 405, { error: 'Use POST to send a message.' }, { Allow: 'POST' });
-  }
+function refuseMethod(res, allow) {
+  sendJson(res, 405, { error: `Use ${allow} here.` }, { Allow: allow });
+}
+
+function refuseMissing(res) {
+  sendJson(res, 404, { error: 'That chat no longer exists.' });
+}
+
+async function chat(req, res, store) {
+  if (req.method !== 'POST') return refuseMethod(res, 'POST');
   const tooLong = { error: 'That message is too long. The limit is 4,000 characters.' };
   const body = await readBody(req);
   if (body === null) return sendJson(res, 413, tooLong);
 
-  const message = parseMessage(body);
+  const { message, chatId = null } = parseJson(body) ?? {};
   if (typeof message !== 'string') {
     return sendJson(res, 400, { error: 'Send JSON with a "message" text.' });
   }
   if (message.length > MAX_MESSAGE_LENGTH) return sendJson(res, 413, tooLong);
   if (message.trim() === '') return sendJson(res, 400, { error: 'Write a message first.' });
+  if (chatId !== null && !(Number.isInteger(chatId) && chatId > 0)) {
+    return sendJson(res, 400, { error: 'The "chatId" must be a positive whole number.' });
+  }
 
-  sendJson(res, 200, { reply: await reply(message) });
+  const answer = await reply(message);
+  const saved = store.add(chatId, message, answer);
+  if (!saved) return refuseMissing(res);
+  sendJson(res, 200, { reply: answer, chat: saved });
 }
 
-export function createApp() {
+async function rename(req, res, store, id) {
+  const tooLong = { error: 'That name is too long. The limit is 100 characters.' };
+  const body = await readBody(req);
+  if (body === null) return sendJson(res, 413, tooLong);
+
+  const { title } = parseJson(body) ?? {};
+  const name = typeof title === 'string' ? title.trim() : '';
+  if (name === '') return sendJson(res, 400, { error: 'Write a name for the chat.' });
+  // Counted by code point, like the automatic names, so an emoji is one.
+  if ([...name].length > MAX_TITLE_LENGTH) return sendJson(res, 413, tooLong);
+
+  const renamed = store.rename(id, name);
+  if (!renamed) return refuseMissing(res);
+  sendJson(res, 200, renamed);
+}
+
+async function savedChat(req, res, store, idText) {
+  if (!['GET', 'PATCH', 'DELETE'].includes(req.method)) return refuseMethod(res, 'GET, PATCH, DELETE');
+  if (!/^[1-9]\d*$/.test(idText)) return refuseMissing(res);
+  const id = Number(idText);
+  if (req.method === 'PATCH') return rename(req, res, store, id);
+  if (req.method === 'DELETE') {
+    return store.remove(id) ? sendJson(res, 200, { id }) : refuseMissing(res);
+  }
+  const found = store.get(id);
+  return found ? sendJson(res, 200, found) : refuseMissing(res);
+}
+
+// Other websites open in the same browser can send requests here too. The name check also
+// stops a site that points its own address at this computer to read the answers.
+function isFromNova({ headers: { host = '', origin } }) {
+  if (!LOCAL_NAMES.includes(host.replace(/:\d+$/, ''))) return false;
+  return origin === undefined || origin.replace(/^https?:\/\//, '') === host;
+}
+
+async function api(req, res, store, path) {
+  if (!isFromNova(req)) return sendJson(res, 403, { error: 'Open Nova on this computer to use it.' });
+  if (path === '/api/chat') return chat(req, res, store);
+  if (path === '/api/chats') {
+    if (req.method !== 'GET') return refuseMethod(res, 'GET');
+    return sendJson(res, 200, { chats: store.list() });
+  }
+  if (path.startsWith('/api/chats/')) {
+    return savedChat(req, res, store, path.slice('/api/chats/'.length));
+  }
+  sendJson(res, 404, { error: 'Not found' });
+}
+
+export function createApp(store = openStore(':memory:')) {
   return createServer((req, res) => {
     const path = req.url.split('?')[0];
-    if (path === '/api/chat') {
-      // Reading fails when the sender disconnects. Close only that connection.
-      chat(req, res).catch(() => res.destroy());
+    if (path.startsWith('/api/')) {
+      api(req, res, store, path).catch((error) => {
+        // Reading fails when the sender disconnects. Close only that connection.
+        if (!req.complete || res.headersSent) return res.destroy();
+        console.error(error);
+        sendJson(res, 500, { error: "Nova couldn't read or save your chats. Try again." });
+      });
       return;
     }
     const route = Object.hasOwn(routes, path) ? routes[path] : null;
