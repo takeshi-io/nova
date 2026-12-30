@@ -70,8 +70,12 @@ const page = `<!doctype html>
       // The open chat, as text from the address. Empty for a new chat that isn't saved yet.
       let openId = '';
       let loading = false;
-      // Goes up each time a chat is opened, so an answer that arrives later can tell.
+      // The open chat exists but couldn't be loaded, so its messages aren't shown.
+      let failed = false;
+      // Goes up each time a chat is loaded, so an answer that arrives later can tell.
       let view = 0;
+      // Goes up only when the person opens a chat, not when the page loads one again by itself.
+      let timesOpened = 0;
 
       // textContent keeps any HTML in a message as plain text.
       function show(sender, text) {
@@ -100,7 +104,7 @@ const page = `<!doctype html>
           // Clicking the open chat doesn't change the address, but it must still load again:
           // the last try may have failed.
           link.addEventListener('click', () => {
-            if (location.hash === '#' + chat.id) return load();
+            if (location.hash === '#' + chat.id) return openChat();
           });
           const row = document.createElement('li');
           row.append(
@@ -126,12 +130,19 @@ const page = `<!doctype html>
         }
       }
 
+      // For when the person opens a chat. The page also calls load by itself, and that must not
+      // clear an error: it stays until the person does something next.
+      function openChat() {
+        timesOpened += 1;
+        error.textContent = '';
+        return load();
+      }
+
       // Shows the chat that the address names, and brings the sidebar up to date.
       async function load() {
         const current = ++view;
         loading = true;
         openId = location.hash.slice(1);
-        error.textContent = '';
         showChats();
         const [saved, opened] = await Promise.all([
           call('GET', '/api/chats'),
@@ -139,11 +150,13 @@ const page = `<!doctype html>
         ]);
         if (current !== view) return;
         loading = false;
+        failed = Boolean(opened.error) && !opened.missing;
         if (opened.missing) {
           openId = '';
           history.replaceState(null, '', location.pathname);
         }
-        error.textContent = opened.error ?? saved.error ?? '';
+        // An error that is already there came from something the person did meanwhile.
+        error.textContent ||= opened.error ?? saved.error ?? '';
         chats = saved.chats ?? chats;
         showChats();
         list.replaceChildren();
@@ -155,12 +168,14 @@ const page = `<!doctype html>
       async function rename(chat) {
         const title = prompt('New name for this chat', chat.title);
         if (title === null) return;
+        error.textContent = '';
         const answer = await call('PATCH', '/api/chats/' + chat.id, { title });
         await finishChange(answer);
       }
 
       async function remove(chat) {
         if (!confirm('Delete "' + chat.title + '"? This cannot be undone.')) return;
+        error.textContent = '';
         const answer = await call('DELETE', '/api/chats/' + chat.id);
         if (!answer.error && String(chat.id) === openId) history.replaceState(null, '', location.pathname);
         await finishChange(answer);
@@ -175,11 +190,19 @@ const page = `<!doctype html>
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
         if (send.disabled || loading) return;
+        // Sending now would show only the new message, as if the older ones were lost.
+        if (failed) {
+          error.textContent = "This chat didn't load, so nothing was sent. Click it in the list to try again.";
+          return;
+        }
+        error.textContent = '';
         send.disabled = true;
         // Read-only while waiting, so nothing typed meanwhile is lost when the box is emptied.
         box.readOnly = true;
         const message = box.value;
         const current = view;
+        const before = timesOpened;
+        const isNew = !openId;
         const answer = await call('POST', '/api/chat', { message, chatId: openId ? Number(openId) : null });
         send.disabled = false;
         box.readOnly = false;
@@ -187,9 +210,12 @@ const page = `<!doctype html>
           error.textContent = answer.error;
         } else {
           box.value = '';
-          // Another chat was opened meanwhile. The message is saved in the chat it was sent to.
-          if (current !== view) return load();
-          error.textContent = '';
+          // The page loaded a chat meanwhile. The message is saved in the chat it was sent to.
+          if (current !== view) {
+            // The person is still in the new chat, which only now has an id.
+            if (isNew && before === timesOpened) history.replaceState(null, '', '#' + answer.chat.id);
+            return load();
+          }
           openId = String(answer.chat.id);
           history.replaceState(null, '', '#' + openId);
           chats = [answer.chat, ...chats.filter((chat) => chat.id !== answer.chat.id)];
@@ -203,11 +229,11 @@ const page = `<!doctype html>
 
       document.getElementById('new').addEventListener('click', () => {
         if (location.hash) history.pushState(null, '', location.pathname);
-        return load();
+        return openChat();
       });
 
       // Clicking a chat and the Back button both change the address.
-      addEventListener('hashchange', load);
+      addEventListener('hashchange', openChat);
 
       box.addEventListener('keydown', (event) => {
         // Enter that confirms a word in an input method must not send. Safari marks it with 229.

@@ -112,3 +112,23 @@ test('saves nothing when a write fails halfway', (t) => {
   assert.throws(() => store.add(chat.id, 'More', null));
   assert.equal(store.get(chat.id).messages.length, 2);
 });
+
+test('says so when a rename cannot be saved, and keeps the old name', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'nova-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const path = join(folder, 'nova.db');
+  const store = openStore(path);
+  t.after(() => store.close());
+  const { id } = store.add(null, 'Hello', 'Hi');
+
+  // While another connection is reading, SQLite can start the change but not save it.
+  const reader = new DatabaseSync(path);
+  t.after(() => reader.close());
+  reader.exec('BEGIN');
+  reader.prepare('SELECT * FROM chats').all();
+  assert.throws(() => store.rename(id, 'Plans'), /locked/);
+  reader.exec('COMMIT');
+
+  assert.deepEqual(titles(store), ['Hello']);
+  assert.equal(store.rename(id, 'Plans').title, 'Plans');
+});

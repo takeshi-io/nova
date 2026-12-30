@@ -853,3 +853,172 @@ test('the page shows why a rename or a delete was refused', async (t) => {
   assert.match(page.error.textContent, /no longer exists/);
   assert.deepEqual(page.sidebar(), ['Second *']);
 });
+
+test('a rename that fails to save shows an error that stays', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const store = openStore(':memory:');
+  const base = await startApp(t, { ...store, rename() { throw new Error('The disk is full'); } });
+  await say(base, 'First');
+  await say(base, 'Second');
+  const page = await openPage(t, { base });
+  page.typedName = 'Plans';
+
+  await page.rename('First');
+  assert.match(page.error.textContent, /couldn't read or save/);
+  assert.deepEqual(page.sidebar(), ['Second', 'First']);
+
+  // A chat that was already loading finishes after it.
+  let release = holdBack(page, (path) => path === '/api/chats/2');
+  const opening = page.open('Second');
+  assert.equal(page.error.textContent, '');
+  await page.rename('First');
+  release();
+  await opening;
+  assert.match(page.error.textContent, /couldn't read or save/);
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+
+  // A message that was already being sent finishes after it.
+  release = holdBack(page, (path) => path === '/api/chat');
+  const sending = page.submit('More');
+  assert.equal(page.error.textContent, '');
+  await page.rename('First');
+  release();
+  await sending;
+  assert.match(page.error.textContent, /couldn't read or save/);
+  assert.deepEqual(page.list(), ['Second', fixedReply, 'More', fixedReply]);
+});
+
+test('a send error stays when another chat finishes loading', async (t) => {
+  const page = await openPageWithTwoChats(t);
+  const realFetch = page.fetch;
+  const long = 'a'.repeat(4001);
+
+  for (const loads of [true, false]) {
+    page.fetch = async (path, options) => (path === '/api/chats/1' && !loads
+      ? Response.json({ error: 'Broken' }, { status: 500 })
+      : realFetch(path, options));
+    const releaseSend = holdBack(page, (path) => path === '/api/chat');
+    const releaseLoad = holdBack(page, (path) => path === '/api/chats/1');
+    const sending = page.submit(long);
+    const opening = page.open('First');
+    releaseSend();
+    await sending;
+    assert.match(page.error.textContent, /4,000/);
+    releaseLoad();
+    await opening;
+    assert.match(page.error.textContent, /4,000/);
+    assert.equal(page.message.value, long);
+    assert.deepEqual(page.list(), loads ? ['First', fixedReply] : []);
+
+    // Opening a chat is the next action, so it clears the error.
+    page.fetch = realFetch;
+    await page.open('Second');
+    assert.equal(page.error.textContent, '');
+  }
+});
+
+test('an error goes away when a rename or a delete is confirmed', async (t) => {
+  const page = await openPageWithTwoChats(t);
+  page.typedName = 'Plans';
+  page.confirmed = true;
+
+  for (const change of [() => page.rename('First'), () => page.remove('Plans')]) {
+    await page.submit(' ');
+    assert.match(page.error.textContent, /Write a message/);
+    await change();
+    assert.equal(page.error.textContent, '');
+  }
+});
+
+test('a new chat opens even if another chat changes while its first message is sending', async (t) => {
+  for (const change of ['rename', 'remove']) {
+    const page = await openPageWithTwoChats(t);
+    page.typedName = 'Plans';
+    page.confirmed = true;
+    await page.newChat();
+
+    let release = holdBack(page, (path) => path === '/api/chat');
+    let sending = page.submit('Third');
+    await page[change]('First');
+    release();
+    await sending;
+    assert.equal(page.location.hash, '#3', change);
+    assert.deepEqual(page.list(), ['Third', fixedReply]);
+    assert.deepEqual(page.sidebar(), ['Third *', 'Second', ...(change === 'rename' ? ['Plans'] : [])]);
+    assert.equal(page.message.value, '');
+    assert.equal(page.error.textContent, '');
+
+    // Pressing New chat as well means the person left it, so the page stays there.
+    await page.newChat();
+    release = holdBack(page, (path) => path === '/api/chat');
+    sending = page.submit('Fourth');
+    await page.newChat();
+    await page[change]('Second');
+    release();
+    await sending;
+    assert.equal(page.location.hash, '', change);
+    assert.deepEqual(page.list(), []);
+    assert.equal(page.sidebar()[0], 'Fourth');
+  }
+});
+
+// Makes the requests to one path fail, until the returned function is called.
+function breakPath(page, broken) {
+  const realFetch = page.fetch;
+  page.fetch = async (path, options) => (path === broken
+    ? Response.json({ error: 'Broken' }, { status: 500 })
+    : realFetch(path, options));
+  return () => { page.fetch = realFetch; };
+}
+
+test('nothing is sent to a chat that failed to load, until it loads', async (t) => {
+  const page = await openPageWithTwoChats(t);
+  const repair = breakPath(page, '/api/chats/1');
+  await page.open('First');
+  assert.equal(page.error.textContent, 'Broken');
+
+  page.requests = 0;
+  await page.submit('More');
+  assert.equal(page.requests, 0);
+  assert.equal(page.message.value, 'More');
+  assert.match(page.error.textContent, /didn't load.*try again/);
+  assert.deepEqual(page.list(), []);
+
+  // Other chats still work.
+  await page.newChat();
+  assert.equal(page.error.textContent, '');
+  await page.submit('Third');
+  assert.deepEqual(page.list(), ['Third', fixedReply]);
+
+  await page.open('First');
+  repair();
+  await page.open('First');
+  assert.equal(page.error.textContent, '');
+  await page.submit('More');
+  assert.deepEqual(page.list(), ['First', fixedReply, 'More', fixedReply]);
+});
+
+test('nothing is sent when the open chat fails to load again after a rename', async (t) => {
+  const page = await openPageWithTwoChats(t);
+  breakPath(page, '/api/chats/2');
+  page.typedName = 'Plans';
+  await page.rename('First');
+  assert.equal(page.error.textContent, 'Broken');
+
+  await page.submit('More');
+  assert.match(page.error.textContent, /didn't load/);
+  assert.equal(page.message.value, 'More');
+  const saved = await (await fetch(`${page.base}/api/chats/2`)).json();
+  assert.equal(saved.messages.length, 2);
+});
+
+test('sending still works when only the list of chats fails to load', async (t) => {
+  const page = await openPageWithTwoChats(t);
+  breakPath(page, '/api/chats');
+  await page.open('First');
+  assert.equal(page.error.textContent, 'Broken');
+
+  await page.submit('More');
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.list(), ['First', fixedReply, 'More', fixedReply]);
+});
