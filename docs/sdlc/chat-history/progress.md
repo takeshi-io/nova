@@ -5,6 +5,19 @@
 2. The routes, and the refusal of requests from other websites
 3. The database file, the Docker volume and the `history` check
 4. Database files stay out of Git and the image, with the `private-files` check. Its commands were run by hand with the protections removed and listed all 8 made-up files, both in Git and in the image. With only `.dockerignore` back, even an image that copies everything had none.
+5. The sidebar: list, open, New chat, reload, Back
+6. Rename and delete
+7. The held Enter
+8. `CLAUDE.md`
+9. Checked in a real browser (Chromium) with Docker, in a separate Compose project on another port: sending, HTML as plain text, a held Enter, New chat, opening a chat, reload, Back, rename, cancelled and confirmed delete, a long list, a narrow window, light and dark. The chats were still there after the container was rebuilt and replaced.
 
 ## Next
-The sidebar.
+`sdlc verify`, the review, then the pull request.
+
+## Small assumptions
+- The buttons beside each chat are the symbols ✎ and ✕, named "Rename ..." and "Delete ..." for screen readers and on hover.
+- The 100-character limit for names counts an emoji as one character, like the automatic names.
+- An address whose chat can't be loaded because the server is down keeps the chat, so a later reload works. Only a chat that no longer exists is dropped.
+
+## Not checked
+- The look of the browser's own Rename and Delete boxes. The browser used for the check may not show them, so a script gave the answers.
