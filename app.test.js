@@ -357,8 +357,9 @@ test('serves the chat page', async (t) => {
 });
 
 // Runs the served page's script against a small stand-in for the browser's page objects.
-async function openPage(t) {
-  const base = await startApp(t);
+// Pass the same base to open a second page on the same server, like a reload or another tab.
+async function openPage(t, { base, hash = '' } = {}) {
+  base ??= await startApp(t);
   const html = await (await fetch(base)).text();
   const script = html.match(/<script>(.*)<\/script>/s)?.[1];
   assert.ok(script, 'the page has a script');
@@ -369,15 +370,22 @@ async function openPage(t) {
     children: [],
     listeners: {},
     append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children.splice(0, Infinity, ...items); },
+    setAttribute(name, value) { this[name] = value; },
     addEventListener(type, listener) { this.listeners[type] = listener; },
     focus() {},
   });
   const elements = {};
   for (const [, id] of html.matchAll(/ id="([^"]+)"/g)) elements[id] = element();
-  const { chat, message, messages, send, error } = elements;
+  const { chat, message, messages, send, error, chats } = elements;
+  const location = { pathname: '/', hash };
+  const setAddress = (state, title, url) => { location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; };
+  const windowListeners = {};
   chat.requestSubmit = () => { page.sent = chat.listeners.submit({ preventDefault() {} }); };
 
   const page = {
+    base,
+    location,
     message,
     send,
     error,
@@ -386,6 +394,17 @@ async function openPage(t) {
     fetch: (path, options) => fetch(base + path, options),
     list: () => messages.children.map((item) => item.textContent),
     items: messages.children,
+    // The open chat has a star.
+    sidebar: () => chats.children.map(({ children: [link] }) => (
+      link.textContent + (link['aria-current'] === 'page' ? ' *' : '')
+    )),
+    chatRow: (title) => chats.children.find(({ children: [link] }) => link.textContent === title).children,
+    go(address) {
+      location.hash = address;
+      return windowListeners.hashchange();
+    },
+    open: (title) => page.go(page.chatRow(title)[0].href),
+    newChat: () => elements.new.listeners.click(),
     async submit(text) {
       message.value = text;
       chat.requestSubmit();
@@ -398,13 +417,18 @@ async function openPage(t) {
       return prevented;
     },
   };
-  runInNewContext(script, {
+  // The script ends by loading the chats, so its result is the promise of that.
+  await runInNewContext(script, {
+    location,
+    history: { pushState: setAddress, replaceState: setAddress },
+    addEventListener(type, listener) { windowListeners[type] = listener; },
     document: { getElementById: (id) => elements[id] ?? null, createElement: element },
     fetch: (...args) => {
       page.requests += 1;
       return page.fetch(...args);
     },
   });
+  page.requests = 0;
   return page;
 }
 
@@ -457,7 +481,7 @@ test('the page shows HTML as plain text', async (t) => {
   const page = await openPage(t);
   const html = '<img src=x onerror="alert(1)">';
 
-  page.fetch = async () => Response.json({ reply: html });
+  page.fetch = async () => Response.json({ reply: html, chat: { id: 1, title: html } });
   await page.submit(html);
   assert.deepEqual(page.list(), [html, html]);
   for (const item of page.items) assert.equal(item.innerHTML, undefined);
@@ -475,7 +499,7 @@ test('the page ignores a second send while one is waiting', async (t) => {
   await page.sent;
   assert.equal(page.requests, 1);
 
-  answer(Response.json({ reply: 'Hi' }));
+  answer(Response.json({ reply: 'Hi', chat: { id: 1, title: 'Hello' } }));
   await first;
   assert.deepEqual(page.list(), ['Hello', 'Hi']);
   assert.equal(page.send.disabled, false);
@@ -495,4 +519,200 @@ test('Enter sends, but not with Shift or while an input method is in use', async
   assert.equal(page.press('Enter', { keyCode: 13 }), true);
   await page.sent;
   assert.deepEqual(page.list(), ['Hello', fixedReply]);
+});
+
+test('serves the sidebar', async (t) => {
+  const base = await startApp(t);
+
+  const html = await (await fetch(base)).text();
+  assert.match(html, /<nav [^>]*aria-label="Chats"/);
+  assert.match(html, /<button id="new"[^>]*>New chat<\/button>/);
+  assert.match(html, /<ul id="chats"[^>]*><\/ul>/);
+});
+
+test('the sidebar lists saved chats and moves the latest to the top', async (t) => {
+  const base = await startApp(t);
+  await say(base, 'First');
+  await say(base, 'Second');
+  const page = await openPage(t, { base });
+  assert.deepEqual(page.sidebar(), ['Second', 'First']);
+  assert.deepEqual(page.list(), []);
+
+  await page.open('First');
+  await page.submit('More');
+  assert.deepEqual(page.sidebar(), ['First *', 'Second']);
+});
+
+test('clicking a chat shows its messages, and new ones go there', async (t) => {
+  const base = await startApp(t);
+  const first = await say(base, 'First');
+  await say(base, 'Second');
+  const page = await openPage(t, { base });
+
+  await page.open('Second');
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  await page.open('First');
+  assert.deepEqual(page.list(), ['First', fixedReply]);
+  assert.deepEqual(page.items.map((item) => item.className), ['you', 'nova']);
+  assert.deepEqual(page.sidebar(), ['Second', 'First *']);
+
+  await page.submit('More');
+  assert.deepEqual(page.list(), ['First', fixedReply, 'More', fixedReply]);
+  const saved = await (await fetch(`${base}/api/chats/${first.id}`)).json();
+  assert.equal(saved.messages.length, 4);
+});
+
+test('New chat starts empty and is saved with its first message', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  assert.deepEqual(page.sidebar(), ['First *']);
+
+  await page.newChat();
+  assert.deepEqual(page.list(), []);
+  assert.deepEqual(page.sidebar(), ['First']);
+  assert.equal(page.location.hash, '');
+  assert.equal((await listChats(page.base)).length, 1);
+
+  await page.submit('Second');
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+});
+
+test('reloading the page keeps the open chat', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  await page.submit('Second');
+
+  for (const { hash } of [page.location, { hash: '#1' }]) {
+    const reloaded = await openPage(t, { base: page.base, hash });
+    const title = hash === '#1' ? 'First' : 'Second';
+    assert.deepEqual(reloaded.list(), [title, fixedReply]);
+    assert.ok(reloaded.sidebar().includes(`${title} *`));
+  }
+  // The Back button changes the address too.
+  await page.go('#1');
+  assert.deepEqual(page.list(), ['First', fixedReply]);
+  await page.go('');
+  assert.deepEqual(page.list(), []);
+});
+
+test('an address with an unknown chat shows an error and a new chat', async (t) => {
+  const base = await startApp(t);
+  await say(base, 'First');
+
+  for (const hash of ['#99', '#abc', '#../chats', '#%']) {
+    const page = await openPage(t, { base, hash });
+    assert.match(page.error.textContent, /./, hash);
+    assert.equal(page.location.hash, '');
+    assert.deepEqual(page.list(), []);
+    assert.ok(page.sidebar().every((title) => !title.endsWith('*')));
+  }
+  const page = await openPage(t, { base, hash: '#99' });
+  await page.submit('Second');
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+});
+
+test('sending to a chat that another tab deleted keeps the text', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await send(page.base, 'DELETE', '/api/chats/1');
+
+  await page.submit('More');
+  assert.match(page.error.textContent, /no longer exists/);
+  assert.equal(page.message.value, 'More');
+
+  // A new chat keeps the text too, so it can be sent there.
+  await page.newChat();
+  assert.equal(page.message.value, 'More');
+  assert.deepEqual(page.sidebar(), []);
+});
+
+test('a chat that cannot be loaded stays in the address', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  const realFetch = page.fetch;
+
+  page.fetch = async () => { throw new TypeError('fetch failed'); };
+  await page.open('First');
+  assert.match(page.error.textContent, /reach/);
+  assert.equal(page.location.hash, '#1');
+  assert.deepEqual(page.sidebar(), ['First *']);
+
+  page.fetch = realFetch;
+  await page.go('#1');
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.list(), ['First', fixedReply]);
+});
+
+// Holds back the requests that match, until release is called.
+function holdBack(page, matches) {
+  const realFetch = page.fetch;
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  page.fetch = async (path, options) => {
+    const res = realFetch(path, options);
+    if (matches(path, options)) await released;
+    return res;
+  };
+  return release;
+}
+
+test('a reply that arrives after opening another chat stays in its own chat', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  await page.submit('Second');
+
+  let release = holdBack(page, (path) => path === '/api/chat');
+  let sending = page.submit('More');
+  await page.open('First');
+  release();
+  await sending;
+  assert.deepEqual(page.list(), ['First', fixedReply]);
+  assert.deepEqual(page.sidebar(), ['Second', 'First *']);
+  assert.equal(page.message.value, '');
+  await page.open('Second');
+  assert.deepEqual(page.list(), ['Second', fixedReply, 'More', fixedReply]);
+
+  // The same from a chat that isn't saved yet, when New chat is pressed.
+  await page.newChat();
+  release = holdBack(page, (path) => path === '/api/chat');
+  sending = page.submit('Third');
+  await page.newChat();
+  release();
+  await sending;
+  assert.deepEqual(page.list(), []);
+  assert.equal(page.location.hash, '');
+  assert.deepEqual(page.sidebar(), ['Third', 'Second', 'First']);
+});
+
+test('the last chat clicked is the one shown', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  await page.submit('Second');
+  await page.newChat();
+
+  const release = holdBack(page, (path) => path === '/api/chats/1');
+  const slow = page.open('First');
+  // Nothing can be sent until the chat has loaded.
+  await page.submit('Too early');
+  assert.equal(page.message.value, 'Too early');
+  await page.open('Second');
+  release();
+  await slow;
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+});
+
+test('the sidebar shows HTML in a name as plain text', async (t) => {
+  const page = await openPage(t);
+  const html = '<img src=x onerror="alert(1)">';
+  await page.submit(html);
+
+  assert.deepEqual(page.sidebar(), [`${html} *`]);
+  for (const part of page.chatRow(html)) assert.equal(part.innerHTML, undefined);
 });

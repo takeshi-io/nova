@@ -15,35 +15,62 @@ const page = `<!doctype html>
     <style>
       :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
       * { box-sizing: border-box; }
-      body { display: flex; flex-direction: column; gap: 0.75rem; height: 100dvh; max-width: 42rem; margin: 0 auto; padding: 1rem; }
+      body { display: grid; grid-template-columns: 16rem minmax(0, 1fr); height: 100dvh; margin: 0; }
+      nav, main { display: flex; flex-direction: column; gap: 0.75rem; min-height: 0; padding: 1rem; }
+      nav { border-right: 1px solid GrayText; }
+      main { width: 100%; max-width: 42rem; margin: 0 auto; }
       h1 { margin: 0; font-size: 1.25rem; }
-      ul { flex: 1; display: flex; flex-direction: column; gap: 0.5rem; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
-      li { max-width: 80%; padding: 0.5rem 0.75rem; border: 1px solid GrayText; border-radius: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-      li.you { align-self: flex-end; background: Highlight; color: HighlightText; }
-      li.nova { align-self: flex-start; }
+      ul { flex: 1; display: flex; flex-direction: column; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+      #chats { gap: 0.25rem; }
+      #chats li { display: flex; align-items: center; flex-shrink: 0; }
+      #chats a { flex: 1; overflow: hidden; padding: 0.5rem; border-radius: 0.5rem; color: inherit; text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
+      #chats a:hover { text-decoration: underline; }
+      #chats a[aria-current] { background: Highlight; color: HighlightText; }
+      #messages { gap: 0.5rem; }
+      #messages li { max-width: 80%; padding: 0.5rem 0.75rem; border: 1px solid GrayText; border-radius: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+      #messages li.you { align-self: flex-end; background: Highlight; color: HighlightText; }
+      #messages li.nova { align-self: flex-start; }
       #error { margin: 0; color: light-dark(#b00020, #ff8a80); }
       #error:empty { display: none; }
       form { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; }
       label { grid-column: 1 / -1; }
       textarea, button { padding: 0.5rem 0.75rem; font: inherit; }
       textarea { resize: vertical; }
+      @media (max-width: 40rem) {
+        body { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+        nav { max-height: 35dvh; border-right: 0; border-bottom: 1px solid GrayText; }
+      }
     </style>
   </head>
   <body>
-    <h1>Nova</h1>
-    <ul id="messages" aria-label="Messages" aria-live="polite"></ul>
-    <p id="error" role="alert"></p>
-    <form id="chat">
-      <label for="message">Your message</label>
-      <textarea id="message" rows="2" autofocus></textarea>
-      <button id="send">Send</button>
-    </form>
+    <nav aria-label="Chats">
+      <h1>Nova</h1>
+      <button id="new" type="button">New chat</button>
+      <ul id="chats"></ul>
+    </nav>
+    <main>
+      <ul id="messages" aria-label="Messages" aria-live="polite"></ul>
+      <p id="error" role="alert"></p>
+      <form id="chat">
+        <label for="message">Your message</label>
+        <textarea id="message" rows="2" autofocus></textarea>
+        <button id="send">Send</button>
+      </form>
+    </main>
     <script>
       const form = document.getElementById('chat');
       const box = document.getElementById('message');
       const send = document.getElementById('send');
       const list = document.getElementById('messages');
       const error = document.getElementById('error');
+      const chatList = document.getElementById('chats');
+
+      let chats = [];
+      // The open chat, as text from the address. Empty for a new chat that isn't saved yet.
+      let openId = '';
+      let loading = false;
+      // Goes up each time a chat is opened, so an answer that arrives later can tell.
+      let view = 0;
 
       // textContent keeps any HTML in a message as plain text.
       function show(sender, text) {
@@ -53,40 +80,95 @@ const page = `<!doctype html>
         list.append(item);
       }
 
-      async function post(message) {
+      function showChats() {
+        chatList.replaceChildren(...chats.map((chat) => {
+          const link = document.createElement('a');
+          link.href = '#' + chat.id;
+          link.textContent = chat.title;
+          link.title = chat.title;
+          if (String(chat.id) === openId) link.setAttribute('aria-current', 'page');
+          const row = document.createElement('li');
+          row.append(link);
+          return row;
+        }));
+      }
+
+      async function call(method, path, data) {
         try {
-          const res = await fetch('/api/chat', {
-            method: 'POST',
+          const res = await fetch(path, {
+            method,
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message }),
+            body: data && JSON.stringify(data),
           });
-          return await res.json();
+          const answer = await res.json();
+          return res.status === 404 ? { ...answer, missing: true } : answer;
         } catch {
           return { error: "Nova can't be reached. Try again." };
         }
       }
 
+      // Shows the chat that the address names, and brings the sidebar up to date.
+      async function load() {
+        const current = ++view;
+        loading = true;
+        openId = location.hash.slice(1);
+        error.textContent = '';
+        showChats();
+        const [saved, opened] = await Promise.all([
+          call('GET', '/api/chats'),
+          openId ? call('GET', '/api/chats/' + encodeURIComponent(openId)) : { messages: [] },
+        ]);
+        if (current !== view) return;
+        loading = false;
+        if (opened.missing) {
+          openId = '';
+          history.replaceState(null, '', location.pathname);
+        }
+        error.textContent = opened.error ?? saved.error ?? '';
+        chats = saved.chats ?? chats;
+        showChats();
+        list.replaceChildren();
+        for (const { sender, text } of opened.messages ?? []) show(sender, text);
+        list.scrollTop = list.scrollHeight;
+        box.focus();
+      }
+
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        if (send.disabled) return;
+        if (send.disabled || loading) return;
         send.disabled = true;
         // Read-only while waiting, so nothing typed meanwhile is lost when the box is emptied.
         box.readOnly = true;
         const message = box.value;
-        const answer = await post(message);
+        const current = view;
+        const answer = await call('POST', '/api/chat', { message, chatId: openId ? Number(openId) : null });
+        send.disabled = false;
+        box.readOnly = false;
         if (answer.error) {
           error.textContent = answer.error;
         } else {
+          box.value = '';
+          // Another chat was opened meanwhile. The message is saved in the chat it was sent to.
+          if (current !== view) return load();
           error.textContent = '';
+          openId = String(answer.chat.id);
+          history.replaceState(null, '', '#' + openId);
+          chats = [answer.chat, ...chats.filter((chat) => chat.id !== answer.chat.id)];
+          showChats();
           show('you', message);
           show('nova', answer.reply);
           list.scrollTop = list.scrollHeight;
-          box.value = '';
         }
-        send.disabled = false;
-        box.readOnly = false;
         box.focus();
       });
+
+      document.getElementById('new').addEventListener('click', () => {
+        if (location.hash) history.pushState(null, '', location.pathname);
+        return load();
+      });
+
+      // Clicking a chat and the Back button both change the address.
+      addEventListener('hashchange', load);
 
       box.addEventListener('keydown', (event) => {
         // Enter that confirms a word in an input method must not send. Safari marks it with 229.
@@ -95,6 +177,8 @@ const page = `<!doctype html>
         event.preventDefault();
         form.requestSubmit();
       });
+
+      load();
     </script>
   </body>
 </html>
