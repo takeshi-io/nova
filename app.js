@@ -26,6 +26,7 @@ const page = `<!doctype html>
       #chats a { flex: 1; overflow: hidden; padding: 0.5rem; border-radius: 0.5rem; color: inherit; text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
       #chats a:hover { text-decoration: underline; }
       #chats a[aria-current] { background: Highlight; color: HighlightText; }
+      #chats button { padding: 0.25rem 0.5rem; border: 0; background: none; color: inherit; cursor: pointer; }
       #messages { gap: 0.5rem; }
       #messages li { max-width: 80%; padding: 0.5rem 0.75rem; border: 1px solid GrayText; border-radius: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
       #messages li.you { align-self: flex-end; background: Highlight; color: HighlightText; }
@@ -80,6 +81,15 @@ const page = `<!doctype html>
         list.append(item);
       }
 
+      function button(symbol, name, onClick) {
+        const item = document.createElement('button');
+        item.textContent = symbol;
+        item.title = name;
+        item.setAttribute('aria-label', name);
+        item.addEventListener('click', onClick);
+        return item;
+      }
+
       function showChats() {
         chatList.replaceChildren(...chats.map((chat) => {
           const link = document.createElement('a');
@@ -88,7 +98,11 @@ const page = `<!doctype html>
           link.title = chat.title;
           if (String(chat.id) === openId) link.setAttribute('aria-current', 'page');
           const row = document.createElement('li');
-          row.append(link);
+          row.append(
+            link,
+            button('✎', 'Rename ' + chat.title, () => rename(chat)),
+            button('✕', 'Delete ' + chat.title, () => remove(chat)),
+          );
           return row;
         }));
       }
@@ -131,6 +145,26 @@ const page = `<!doctype html>
         for (const { sender, text } of opened.messages ?? []) show(sender, text);
         list.scrollTop = list.scrollHeight;
         box.focus();
+      }
+
+      async function rename(chat) {
+        const title = prompt('New name for this chat', chat.title);
+        if (title === null) return;
+        const answer = await call('PATCH', '/api/chats/' + chat.id, { title });
+        await finishChange(answer);
+      }
+
+      async function remove(chat) {
+        if (!confirm('Delete "' + chat.title + '"? This cannot be undone.')) return;
+        const answer = await call('DELETE', '/api/chats/' + chat.id);
+        if (!answer.error && String(chat.id) === openId) history.replaceState(null, '', location.pathname);
+        await finishChange(answer);
+      }
+
+      // A missing chat was deleted in another tab, so the sidebar has to catch up as well.
+      async function finishChange(answer) {
+        if (!answer.error || answer.missing) await load();
+        if (answer.error) error.textContent = answer.error;
       }
 
       form.addEventListener('submit', async (event) => {

@@ -405,6 +405,12 @@ async function openPage(t, { base, hash = '' } = {}) {
     },
     open: (title) => page.go(page.chatRow(title)[0].href),
     newChat: () => elements.new.listeners.click(),
+    // What the person answers in the browser's boxes. null and false mean Cancel.
+    typedName: null,
+    confirmed: false,
+    asked: [],
+    rename: (title) => page.chatRow(title)[1].listeners.click(),
+    remove: (title) => page.chatRow(title)[2].listeners.click(),
     async submit(text) {
       message.value = text;
       chat.requestSubmit();
@@ -422,6 +428,8 @@ async function openPage(t, { base, hash = '' } = {}) {
     location,
     history: { pushState: setAddress, replaceState: setAddress },
     addEventListener(type, listener) { windowListeners[type] = listener; },
+    prompt(question, value) { page.asked.push(value); return page.typedName; },
+    confirm(question) { page.asked.push(question); return page.confirmed; },
     document: { getElementById: (id) => elements[id] ?? null, createElement: element },
     fetch: (...args) => {
       page.requests += 1;
@@ -715,4 +723,78 @@ test('the sidebar shows HTML in a name as plain text', async (t) => {
 
   assert.deepEqual(page.sidebar(), [`${html} *`]);
   for (const part of page.chatRow(html)) assert.equal(part.innerHTML, undefined);
+});
+
+async function openPageWithTwoChats(t) {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  await page.submit('Second');
+  page.requests = 0;
+  return page;
+}
+
+test('renames a chat from the sidebar', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  page.typedName = '  Plans  ';
+  await page.rename('First');
+  assert.deepEqual(page.asked, ['First']);
+  assert.deepEqual(page.sidebar(), ['Second *', 'Plans']);
+  assert.deepEqual((await listChats(page.base)).map((chat) => chat.title), ['Second', 'Plans']);
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+});
+
+test('deletes a chat from the sidebar', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  page.confirmed = true;
+  await page.remove('First');
+  assert.match(page.asked[0], /First/);
+  assert.deepEqual(page.sidebar(), ['Second *']);
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.equal((await listChats(page.base)).length, 1);
+});
+
+test('deleting the open chat goes to a new chat', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  page.confirmed = true;
+  await page.remove('Second');
+  assert.deepEqual(page.sidebar(), ['First']);
+  assert.deepEqual(page.list(), []);
+  assert.equal(page.location.hash, '');
+  assert.equal(page.error.textContent, '');
+
+  await page.submit('Third');
+  assert.deepEqual(page.sidebar(), ['Third *', 'First']);
+});
+
+test('cancelling a rename or a delete changes nothing', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  await page.rename('First');
+  await page.remove('First');
+  assert.equal(page.asked.length, 2);
+  assert.equal(page.requests, 0);
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+});
+
+test('the page shows why a rename or a delete was refused', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  page.typedName = '  ';
+  await page.rename('First');
+  assert.match(page.error.textContent, /name/);
+  page.typedName = 'a'.repeat(101);
+  await page.rename('First');
+  assert.match(page.error.textContent, /100/);
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+
+  // Another tab deleted it. The sidebar catches up.
+  await send(page.base, 'DELETE', '/api/chats/1');
+  page.typedName = 'Plans';
+  await page.rename('First');
+  assert.match(page.error.textContent, /no longer exists/);
+  assert.deepEqual(page.sidebar(), ['Second *']);
 });
