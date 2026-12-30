@@ -929,3 +929,35 @@ test('an error goes away when a rename or a delete is confirmed', async (t) => {
     assert.equal(page.error.textContent, '');
   }
 });
+
+test('a new chat opens even if another chat changes while its first message is sending', async (t) => {
+  for (const change of ['rename', 'remove']) {
+    const page = await openPageWithTwoChats(t);
+    page.typedName = 'Plans';
+    page.confirmed = true;
+    await page.newChat();
+
+    let release = holdBack(page, (path) => path === '/api/chat');
+    let sending = page.submit('Third');
+    await page[change]('First');
+    release();
+    await sending;
+    assert.equal(page.location.hash, '#3', change);
+    assert.deepEqual(page.list(), ['Third', fixedReply]);
+    assert.deepEqual(page.sidebar(), ['Third *', 'Second', ...(change === 'rename' ? ['Plans'] : [])]);
+    assert.equal(page.message.value, '');
+    assert.equal(page.error.textContent, '');
+
+    // Pressing New chat as well means the person left it, so the page stays there.
+    await page.newChat();
+    release = holdBack(page, (path) => path === '/api/chat');
+    sending = page.submit('Fourth');
+    await page.newChat();
+    await page[change]('Second');
+    release();
+    await sending;
+    assert.equal(page.location.hash, '', change);
+    assert.deepEqual(page.list(), []);
+    assert.equal(page.sidebar()[0], 'Fourth');
+  }
+});

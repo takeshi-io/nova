@@ -70,8 +70,10 @@ const page = `<!doctype html>
       // The open chat, as text from the address. Empty for a new chat that isn't saved yet.
       let openId = '';
       let loading = false;
-      // Goes up each time a chat is opened, so an answer that arrives later can tell.
+      // Goes up each time a chat is loaded, so an answer that arrives later can tell.
       let view = 0;
+      // Goes up only when the person opens a chat, not when the page loads one again by itself.
+      let timesOpened = 0;
 
       // textContent keeps any HTML in a message as plain text.
       function show(sender, text) {
@@ -129,6 +131,7 @@ const page = `<!doctype html>
       // For when the person opens a chat. The page also calls load by itself, and that must not
       // clear an error: it stays until the person does something next.
       function openChat() {
+        timesOpened += 1;
         error.textContent = '';
         return load();
       }
@@ -190,6 +193,8 @@ const page = `<!doctype html>
         box.readOnly = true;
         const message = box.value;
         const current = view;
+        const before = timesOpened;
+        const isNew = !openId;
         const answer = await call('POST', '/api/chat', { message, chatId: openId ? Number(openId) : null });
         send.disabled = false;
         box.readOnly = false;
@@ -197,8 +202,12 @@ const page = `<!doctype html>
           error.textContent = answer.error;
         } else {
           box.value = '';
-          // Another chat was opened meanwhile. The message is saved in the chat it was sent to.
-          if (current !== view) return load();
+          // The page loaded a chat meanwhile. The message is saved in the chat it was sent to.
+          if (current !== view) {
+            // The person is still in the new chat, which only now has an id.
+            if (isNew && before === timesOpened) history.replaceState(null, '', '#' + answer.chat.id);
+            return load();
+          }
           openId = String(answer.chat.id);
           history.replaceState(null, '', '#' + openId);
           chats = [answer.chat, ...chats.filter((chat) => chat.id !== answer.chat.id)];
