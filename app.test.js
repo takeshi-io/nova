@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -301,8 +301,8 @@ test('refuses requests that come from other websites', async (t) => {
 });
 
 // Runs the real server.js in its own process.
-function startServer(t, dbPath) {
-  const server = spawn(process.execPath, [join(import.meta.dirname, 'server.js')], {
+function startServer(t, dbPath, folder = import.meta.dirname) {
+  const server = spawn(process.execPath, [join(folder, 'server.js')], {
     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', DB_PATH: dbPath },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -328,6 +328,28 @@ test('keeps the chats when the server restarts', async (t) => {
   const chat = await say(before.base, 'Hello');
   before.server.kill('SIGTERM');
   assert.deepEqual(await once(before.server, 'exit'), [0, null]);
+
+  const after = await start();
+  assert.deepEqual(await listChats(after.base), [chat]);
+});
+
+test('uses the default database when DB_PATH is empty', async (t) => {
+  // The default is next to server.js, so a copy keeps this test away from the real database.
+  const folder = temporaryFolder(t);
+  for (const file of ['package.json', 'app.js', 'server.js', 'store.js']) {
+    copyFileSync(join(import.meta.dirname, file), join(folder, file));
+  }
+  const start = async () => {
+    const server = startServer(t, '', folder);
+    const [line] = await once(server.stdout, 'data');
+    return { server, base: String(line).match(/http:\S+/)[0] };
+  };
+
+  const before = await start();
+  const chat = await say(before.base, 'Hello');
+  assert.ok(existsSync(join(folder, 'data', 'nova.db')));
+  before.server.kill('SIGTERM');
+  await once(before.server, 'exit');
 
   const after = await start();
   assert.deepEqual(await listChats(after.base), [chat]);

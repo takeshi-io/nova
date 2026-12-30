@@ -13,6 +13,10 @@
 
 10. After the first review: clicking the open chat loads it again, for when the last try failed. The stand-in in the page tests now ignores an unchanged address, like a browser. A new test covers a page that disconnects halfway, because the older one uses the host name `nova`, which the new check refuses first.
 
+The blocker is solved: the sdlc plugin now accepts several reasons for changed tests, when each is listed with the changes it covers. After the second review, steps 10 to 14 were added to the plan:
+
+- Step 10: an empty `DB_PATH` uses the default location.
+
 ## Next
 `sdlc verify`, the second review, then the pull request.
 
