@@ -527,6 +527,13 @@ test('Enter sends, but not with Shift or while an input method is in use', async
   assert.equal(page.press('Enter', { keyCode: 13 }), true);
   await page.sent;
   assert.deepEqual(page.list(), ['Hello', fixedReply]);
+
+  // Holding Enter repeats the key. The repeats neither send nor add a line break.
+  assert.equal(page.press('Enter', { repeat: true }), true);
+  assert.equal(page.sent, null);
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.list(), ['Hello', fixedReply]);
+  assert.equal(page.press('Enter', { repeat: true, shiftKey: true }), false);
 });
 
 test('serves the sidebar', async (t) => {

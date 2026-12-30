@@ -209,7 +209,8 @@ const page = `<!doctype html>
         const composing = event.isComposing || event.keyCode === 229;
         if (event.key !== 'Enter' || event.shiftKey || composing) return;
         event.preventDefault();
-        form.requestSubmit();
+        // Holding Enter repeats it. Only the first press sends.
+        if (!event.repeat) form.requestSubmit();
       });
 
       load();
