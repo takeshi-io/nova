@@ -10,7 +10,7 @@
 Each page test failed before its fix, except two that guard what already worked: an error goes away when a rename or delete is confirmed, and sending works when only the list of chats fails to load.
 
 ## Next
-`sdlc verify`, then the review and the pull request.
+`sdlc verify` passes. Next is the review, then the pull request.
 
 ## Small assumptions
 - An error about a chat that didn't load follows the same rule as the others. If the page then loads that chat again by itself, because a message or a rename finished, the old error stays until the next action.
