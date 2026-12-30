@@ -7,15 +7,114 @@
 #                       problems. Anything else counts as a code failure.
 #   ::sdlc::step NAME   a check. A failure here counts as a code failure.
 #
-# Rules: publish no ports, and clean up only this run's own Compose project.
+# Rules: publish no ports, and clean up only this run's own Compose project and files.
 set -e
 cd "$(dirname "$0")/.."
 
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-nova-verify}"
-trap 'docker compose down --volumes --remove-orphans' EXIT
+
+# The clean-up deletes the project's volumes, so it must never run on a real project.
+check_project_name() {
+  case "$COMPOSE_PROJECT_NAME" in
+    *-verify) ;;
+    *) echo "Error: the Compose project name '$COMPOSE_PROJECT_NAME' doesn't end in -verify, so it may hold real chats." >&2
+      return 1 ;;
+  esac
+}
+
+# With a fixed name, the real project and the checks would share one volume, and the clean-up
+# would delete the real chats. Use it with "env", and "env -u ..." to look at the real project.
+check_volume_name() {
+  local config project volume
+  config=$("$@" docker compose config)
+  project=$(echo "$config" | sed -n 's/^name: //p')
+  volume=$(echo "$config" | awk '
+    /^[^ ]/ { volumes = ($0 == "volumes:") }
+    /^  [^ ]/ { data = ($0 == "  data:") }
+    volumes && data && /^    name: / { print $2 }')
+  [ "$volume" != "${project}_data" ] || return 0
+  echo "Error: in the Compose project '$project', the chat volume is named '$volume', not '${project}_data'. Remove its fixed name from compose.yaml." >&2
+  return 1
+}
+
+# Made-up database files. The private-files check proves that Git and the image leave them out.
+decoys=(
+  verify-decoy.db verify-decoy.db-wal verify-decoy.db-shm verify-decoy.db-journal
+  data/verify-decoy.db data/verify-decoy.db-wal data/verify-decoy.db-shm data/verify-decoy.db-journal
+)
+trial="" # a temporary folder, made by the clean-up check
+cleanup() {
+  local code=$?
+  [ -z "$trial" ] || rm -rf "$trial"
+  # By exact name, so a real database is never touched. The folder goes only when it is empty.
+  rm -f "${decoys[@]}"
+  rmdir data 2>/dev/null || true
+  if ! check_project_name; then
+    [ "$code" != 0 ] || code=1
+    exit "$code"
+  fi
+  docker compose down --volumes --remove-orphans
+}
 
 echo "::sdlc::setup"
+# Before the clean-up is switched on, so a refused run touches nothing.
+check_project_name
+check_volume_name env
+check_volume_name env -u COMPOSE_PROJECT_NAME
+trap cleanup EXIT
+mkdir -p data
+for decoy in "${decoys[@]}"; do
+  echo "Made up by scripts/verify" > "$decoy"
+done
 docker compose build
+
+echo "::sdlc::step clean-up"
+# Proves that a run can't delete the real chats. It runs copies of this script with a stand-in
+# for docker, which only reads the compose file, writes down each command and fails the rest.
+trial=$(mktemp -d)
+mkdir "$trial/bin"
+cat > "$trial/bin/docker" <<'STANDIN'
+#!/bin/bash
+echo "$*" >> "$TRIAL_LOG"
+[ "$*" != "compose config" ] || exec "$REAL_DOCKER" "$@"
+exit 1
+STANDIN
+chmod +x "$trial/bin/docker"
+real_docker=$(command -v docker)
+
+# Every copy must fail, show the text, run exactly these docker commands and leave no files.
+try_copy() { # project name, line to add to compose.yaml, line to run after the start, text, commands
+  local copy="$trial/project" output commands files
+  rm -rf "$copy" "$trial/log"
+  mkdir -p "$copy/scripts"
+  touch "$trial/log"
+  { cat compose.yaml; echo "$2"; } > "$copy/compose.yaml"
+  awk -v line="$3" '$0 == "docker compose build" { print line } { print }' scripts/verify > "$copy/scripts/verify"
+  # The output is kept back, so that its ::sdlc:: lines don't look like this run's own.
+  if output=$(PATH="$trial/bin:$PATH" REAL_DOCKER="$real_docker" TRIAL_LOG="$trial/log" \
+    COMPOSE_PROJECT_NAME="$1" bash "$copy/scripts/verify" 2>&1); then
+    output="It passed. $output"
+  else
+    commands=$(paste -sd, "$trial/log")
+    files=$(ls -A "$copy" | paste -sd, -)
+    case "$output" in
+      *"$4"*) [ "$commands" != "$5" ] || [ "$files" != compose.yaml,scripts ] || return 0 ;;
+    esac
+  fi
+  echo "Error: a copy with the project name '$1' and '$2$3' did not stop as it should."
+  echo "Docker commands: $commands. Files: $files. Output:"
+  echo "$output" | sed 's/^/  /'
+  return 1
+}
+config="compose config"
+try_copy nova "" "" "'nova'" ""
+try_copy nova-verify "" "COMPOSE_PROJECT_NAME=nova; exit 0" "'nova'" "$config,$config"
+try_copy nova-verify "    name: nova_data" "" "is named 'nova_data'" "$config"
+try_copy nova-verify "    name: nova-verify_data" "" "is named 'nova-verify_data'" "$config,$config"
+try_copy nova-verify "    external: true" "" "is named 'data'" "$config"
+# Nothing wrong here, so this one does clean up. It shows that the others would notice it.
+try_copy nova-verify "" "" "" "$config,$config,compose build,compose down --volumes --remove-orphans"
+echo "Only a -verify project with its own volume is cleaned up"
 
 # "docker compose run" does not publish the ports in compose.yaml.
 echo "::sdlc::step tests"
@@ -33,3 +132,41 @@ docker compose run --rm -T web sh -c '
   echo "Error: /health did not answer within 10 seconds"
   exit 1
 '
+
+echo "::sdlc::step private-files"
+# Everything that Git tracks or would add.
+in_git=$(git ls-files --cached --others --exclude-standard -- data '*.db' '*.db-*')
+if [ -n "$in_git" ]; then
+  echo "Error: Git does not leave out these database files:" $in_git
+  exit 1
+fi
+# -xdev skips the volume, which is not part of the image.
+in_image=$(docker compose run --rm -T --user root web \
+  find / -xdev '(' -name '*.db' -o -name '*.db-*' -o -path /app/data ')')
+if [ -n "$in_image" ]; then
+  echo "Error: the image contains these database files:" $in_image
+  exit 1
+fi
+echo "No database files in Git or in the image"
+
+echo "::sdlc::step history"
+# Saves a chat in one container and looks for it in a new one. Only the volume is shared.
+request_in_new_container() {
+  docker compose run --rm -T web sh -c '
+    node server.js >/dev/null &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 1
+      wget -qO /dev/null http://127.0.0.1:3000/health && break
+    done
+    wget -qO- "$@"
+  ' sh "$@"
+}
+# A new name each time, so a chat left by an interrupted run can't pass the check.
+chat="history-$(date +%s)-$$"
+request_in_new_container --header 'Content-Type: application/json' \
+  --post-data "{\"message\":\"$chat\"}" http://127.0.0.1:3000/api/chat
+chats=$(request_in_new_container http://127.0.0.1:3000/api/chats)
+case "$chats" in
+  *"$chat"*) echo "The chat is still there in a new container" ;;
+  *) echo "Error: the chat is missing in a new container: $chats"; exit 1 ;;
+esac

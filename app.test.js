@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
 import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createApp } from './app.js';
+import { openStore } from './store.js';
 
 test('serves the Nova page and the health check', async (t) => {
   // Port 0 lets the OS pick a free port, so tests never clash.
@@ -23,8 +29,8 @@ test('serves the Nova page and the health check', async (t) => {
 
 const fixedReply = "I can't answer questions yet, but your message arrived.";
 
-async function startApp(t) {
-  const server = createApp().listen(0, '127.0.0.1');
+async function startApp(t, store) {
+  const server = createApp(store).listen(0, '127.0.0.1');
   t.after(() => {
     server.close();
     // Without this, a request that never gets an answer would hang the test run.
@@ -48,7 +54,7 @@ test('answers a chat message with the fixed reply', async (t) => {
   const res = await postChat(base, JSON.stringify({ message: 'Hello' }));
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('content-type'), 'application/json');
-  assert.deepEqual(await res.json(), { reply: fixedReply });
+  assert.deepEqual(await res.json(), { reply: fixedReply, chat: { id: 1, title: 'Hello' } });
 });
 
 test('only accepts POST on the chat route', async (t) => {
@@ -128,6 +134,259 @@ test('keeps running when a sender disconnects halfway', async (t) => {
   assert.equal(res.status, 200);
 });
 
+function send(base, method, path, data) {
+  return fetch(base + path, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+}
+
+async function say(base, message, chatId) {
+  return (await (await send(base, 'POST', '/api/chat', { message, chatId })).json()).chat;
+}
+
+const listChats = async (base) => (await (await fetch(`${base}/api/chats`)).json()).chats;
+
+test('saves chats, lists them newest first and opens one', async (t) => {
+  const base = await startApp(t);
+  assert.deepEqual(await listChats(base), []);
+
+  const first = await say(base, 'First');
+  const second = await say(base, 'Second', null);
+  assert.deepEqual(await listChats(base), [second, first]);
+
+  assert.deepEqual(await say(base, 'More', first.id), first);
+  assert.deepEqual(await listChats(base), [first, second]);
+
+  const res = await fetch(`${base}/api/chats/${first.id}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    ...first,
+    messages: [
+      { sender: 'you', text: 'First' },
+      { sender: 'nova', text: fixedReply },
+      { sender: 'you', text: 'More' },
+      { sender: 'nova', text: fixedReply },
+    ],
+  });
+});
+
+test('renames a chat', async (t) => {
+  const base = await startApp(t);
+  const { id } = await say(base, 'Hello');
+
+  const res = await send(base, 'PATCH', `/api/chats/${id}`, { title: '  Plans  ' });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id, title: 'Plans' });
+  assert.deepEqual(await listChats(base), [{ id, title: 'Plans' }]);
+});
+
+test('refuses a bad chat name and keeps the old one', async (t) => {
+  const base = await startApp(t);
+  const { id } = await say(base, 'Hello');
+  const rename = (data) => send(base, 'PATCH', `/api/chats/${id}`, data);
+
+  for (const data of [{ title: '' }, { title: ' \n ' }, { title: 5 }, { title: null }, {}, [], null, undefined]) {
+    await assertRefused(await rename(data), 400, /./);
+  }
+  await assertRefused(await rename({ title: 'a'.repeat(101) }), 413, /100/);
+  await assertRefused(await rename({ title: 'a'.repeat(70_000) }), 413, /100/);
+  assert.deepEqual(await listChats(base), [{ id, title: 'Hello' }]);
+
+  // Counted after trimming, and an emoji counts as one.
+  assert.equal((await rename({ title: ` ${'a'.repeat(100)} ` })).status, 200);
+  assert.equal((await rename({ title: '😀'.repeat(100) })).status, 200);
+});
+
+test('deletes a chat', async (t) => {
+  const base = await startApp(t);
+  const kept = await say(base, 'Kept');
+  const { id } = await say(base, 'Gone');
+
+  const res = await send(base, 'DELETE', `/api/chats/${id}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id });
+  assert.deepEqual(await listChats(base), [kept]);
+});
+
+test('says so when a chat does not exist', async (t) => {
+  const base = await startApp(t);
+  const missing = /no longer exists/;
+
+  for (const id of ['5', '0', '-1', '1.5', 'abc', '', '9'.repeat(400), '1/2']) {
+    await assertRefused(await fetch(`${base}/api/chats/${id}`), 404, missing);
+  }
+  await assertRefused(await send(base, 'PATCH', '/api/chats/5', { title: 'Plans' }), 404, missing);
+  await assertRefused(await send(base, 'DELETE', '/api/chats/5'), 404, missing);
+  await assertRefused(await send(base, 'POST', '/api/chat', { message: 'Hello', chatId: 5 }), 404, missing);
+  assert.deepEqual(await listChats(base), []);
+});
+
+test('refuses a chat id that is not a positive whole number', async (t) => {
+  const base = await startApp(t);
+
+  for (const chatId of [0, -1, 1.5, '1', '', true, [], {}]) {
+    const res = await send(base, 'POST', '/api/chat', { message: 'Hello', chatId });
+    await assertRefused(res, 400, /./);
+  }
+  assert.deepEqual(await listChats(base), []);
+});
+
+test('names the allowed methods on the saved chat routes', async (t) => {
+  const base = await startApp(t);
+
+  for (const [path, method, allow] of [
+    ['/api/chats', 'POST', 'GET'],
+    ['/api/chats', 'DELETE', 'GET'],
+    ['/api/chats/1', 'POST', 'GET, PATCH, DELETE'],
+    ['/api/chats/1', 'PUT', 'GET, PATCH, DELETE'],
+  ]) {
+    const res = await fetch(base + path, { method });
+    assert.equal(res.headers.get('allow'), allow);
+    await assertRefused(res, 405, /./);
+  }
+});
+
+test('answers with an error when the database fails, and keeps running', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const store = openStore(':memory:');
+  const base = await startApp(t, store);
+  store.close();
+
+  await assertRefused(await fetch(`${base}/api/chats`), 500, /./);
+  await assertRefused(await fetch(`${base}/api/chats/1`), 500, /./);
+  await assertRefused(await send(base, 'POST', '/api/chat', { message: 'Hello' }), 500, /./);
+  assert.equal(logged.mock.callCount(), 3);
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+});
+
+// fetch doesn't let a test choose the Host header.
+async function statusFor(base, path, headers, method = 'GET') {
+  const req = request(base + path, { method, headers });
+  req.end();
+  const [res] = await once(req, 'response');
+  res.resume();
+  return res.statusCode;
+}
+
+test('refuses requests that come from other websites', async (t) => {
+  const base = await startApp(t);
+  const { host } = new URL(base);
+
+  for (const headers of [
+    { Host: 'evil.example' },
+    { Host: `evil.example:${new URL(base).port}` },
+    { Host: 'localhost.evil.example' },
+    { Host: 'evil.example', Origin: 'http://evil.example' },
+    { Host: host, Origin: 'http://evil.example' },
+    { Host: host, Origin: 'http://127.0.0.1:1' },
+    { Host: host, Origin: 'null' },
+  ]) {
+    assert.equal(await statusFor(base, '/api/chats', headers), 403);
+    assert.equal(await statusFor(base, '/api/chats/1', headers, 'DELETE'), 403);
+    assert.equal(await statusFor(base, '/api/chat', headers, 'POST'), 403);
+  }
+  for (const headers of [
+    { Host: host },
+    { Host: host, Origin: base },
+    { Host: 'localhost' },
+    { Host: 'localhost:47820', Origin: 'http://localhost:47820' },
+    { Host: '[::1]:47820' },
+  ]) {
+    assert.equal(await statusFor(base, '/api/chats', headers), 200);
+  }
+  // The container's health check may use any name.
+  assert.equal(await statusFor(base, '/health', { Host: 'evil.example' }), 200);
+});
+
+// Runs the real server.js in its own process.
+function startServer(t, dbPath, folder = import.meta.dirname) {
+  const server = spawn(process.execPath, [join(folder, 'server.js')], {
+    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', DB_PATH: dbPath },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => server.kill('SIGKILL'));
+  return server;
+}
+
+function temporaryFolder(t) {
+  const folder = mkdtempSync(join(tmpdir(), 'nova-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  return folder;
+}
+
+test('keeps the chats when the server restarts', async (t) => {
+  const dbPath = join(temporaryFolder(t), 'data', 'nova.db');
+  const start = async () => {
+    const server = startServer(t, dbPath);
+    const [line] = await once(server.stdout, 'data');
+    return { server, base: String(line).match(/http:\S+/)[0] };
+  };
+
+  const before = await start();
+  const chat = await say(before.base, 'Hello');
+  before.server.kill('SIGTERM');
+  assert.deepEqual(await once(before.server, 'exit'), [0, null]);
+
+  const after = await start();
+  assert.deepEqual(await listChats(after.base), [chat]);
+});
+
+test('uses the default database when DB_PATH is empty', async (t) => {
+  // The default is next to server.js, so a copy keeps this test away from the real database.
+  const folder = temporaryFolder(t);
+  for (const file of ['package.json', 'app.js', 'server.js', 'store.js']) {
+    copyFileSync(join(import.meta.dirname, file), join(folder, file));
+  }
+  const start = async () => {
+    const server = startServer(t, '', folder);
+    const [line] = await once(server.stdout, 'data');
+    return { server, base: String(line).match(/http:\S+/)[0] };
+  };
+
+  const before = await start();
+  const chat = await say(before.base, 'Hello');
+  assert.ok(existsSync(join(folder, 'data', 'nova.db')));
+  before.server.kill('SIGTERM');
+  await once(before.server, 'exit');
+
+  const after = await start();
+  assert.deepEqual(await listChats(after.base), [chat]);
+});
+
+test('does not start when the database cannot be opened', async (t) => {
+  const dbPath = join(temporaryFolder(t), 'nova.db');
+  writeFileSync(dbPath, 'This is not a database. '.repeat(100));
+
+  const server = startServer(t, dbPath);
+  let errors = '';
+  server.stderr.on('data', (data) => { errors += data; });
+  const [code] = await once(server, 'close');
+  assert.equal(code, 1);
+  assert.match(errors, /not a database/);
+});
+
+test('keeps running when the page disconnects halfway through a message', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const base = await startApp(t);
+  const { host, port } = new URL(base);
+
+  // With Nova's own host name, so the server is reading the message when the connection drops.
+  const socket = connect(port, '127.0.0.1');
+  await once(socket, 'connect');
+  socket.write(`POST /api/chat HTTP/1.1\r\nHost: ${host}\r\nContent-Length: 100\r\n\r\n{"mess`);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  socket.destroy();
+  await once(socket, 'close');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  assert.equal((await postChat(base, JSON.stringify({ message: 'Hello' }))).status, 200);
+  assert.equal((await listChats(base)).length, 1);
+  // A dropped connection is not a database error.
+  assert.equal(logged.mock.callCount(), 0);
+});
+
 test('serves the chat page', async (t) => {
   const base = await startApp(t);
 
@@ -140,8 +399,9 @@ test('serves the chat page', async (t) => {
 });
 
 // Runs the served page's script against a small stand-in for the browser's page objects.
-async function openPage(t) {
-  const base = await startApp(t);
+// Pass the same base to open a second page on the same server, like a reload or another tab.
+async function openPage(t, { base, hash = '' } = {}) {
+  base ??= await startApp(t);
   const html = await (await fetch(base)).text();
   const script = html.match(/<script>(.*)<\/script>/s)?.[1];
   assert.ok(script, 'the page has a script');
@@ -152,15 +412,22 @@ async function openPage(t) {
     children: [],
     listeners: {},
     append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children.splice(0, Infinity, ...items); },
+    setAttribute(name, value) { this[name] = value; },
     addEventListener(type, listener) { this.listeners[type] = listener; },
     focus() {},
   });
   const elements = {};
   for (const [, id] of html.matchAll(/ id="([^"]+)"/g)) elements[id] = element();
-  const { chat, message, messages, send, error } = elements;
+  const { chat, message, messages, send, error, chats } = elements;
+  const location = { pathname: '/', hash };
+  const setAddress = (state, title, url) => { location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; };
+  const windowListeners = {};
   chat.requestSubmit = () => { page.sent = chat.listeners.submit({ preventDefault() {} }); };
 
   const page = {
+    base,
+    location,
     message,
     send,
     error,
@@ -169,6 +436,28 @@ async function openPage(t) {
     fetch: (path, options) => fetch(base + path, options),
     list: () => messages.children.map((item) => item.textContent),
     items: messages.children,
+    // The open chat has a star.
+    sidebar: () => chats.children.map(({ children: [link] }) => (
+      link.textContent + (link['aria-current'] === 'page' ? ' *' : '')
+    )),
+    chatRow: (title) => chats.children.find(({ children: [link] }) => link.textContent === title).children,
+    // Like a browser, this only reports an address that is different.
+    async go(address) {
+      if (address === location.hash) return;
+      location.hash = address;
+      await windowListeners.hashchange();
+    },
+    open(title) {
+      const [link] = page.chatRow(title);
+      return Promise.all([link.listeners.click?.(), page.go(link.href)]);
+    },
+    newChat: () => elements.new.listeners.click(),
+    // What the person answers in the browser's boxes. null and false mean Cancel.
+    typedName: null,
+    confirmed: false,
+    asked: [],
+    rename: (title) => page.chatRow(title)[1].listeners.click(),
+    remove: (title) => page.chatRow(title)[2].listeners.click(),
     async submit(text) {
       message.value = text;
       chat.requestSubmit();
@@ -181,13 +470,20 @@ async function openPage(t) {
       return prevented;
     },
   };
-  runInNewContext(script, {
+  // The script ends by loading the chats, so its result is the promise of that.
+  await runInNewContext(script, {
+    location,
+    history: { pushState: setAddress, replaceState: setAddress },
+    addEventListener(type, listener) { windowListeners[type] = listener; },
+    prompt(question, value) { page.asked.push(value); return page.typedName; },
+    confirm(question) { page.asked.push(question); return page.confirmed; },
     document: { getElementById: (id) => elements[id] ?? null, createElement: element },
     fetch: (...args) => {
       page.requests += 1;
       return page.fetch(...args);
     },
   });
+  page.requests = 0;
   return page;
 }
 
@@ -240,7 +536,7 @@ test('the page shows HTML as plain text', async (t) => {
   const page = await openPage(t);
   const html = '<img src=x onerror="alert(1)">';
 
-  page.fetch = async () => Response.json({ reply: html });
+  page.fetch = async () => Response.json({ reply: html, chat: { id: 1, title: html } });
   await page.submit(html);
   assert.deepEqual(page.list(), [html, html]);
   for (const item of page.items) assert.equal(item.innerHTML, undefined);
@@ -258,7 +554,7 @@ test('the page ignores a second send while one is waiting', async (t) => {
   await page.sent;
   assert.equal(page.requests, 1);
 
-  answer(Response.json({ reply: 'Hi' }));
+  answer(Response.json({ reply: 'Hi', chat: { id: 1, title: 'Hello' } }));
   await first;
   assert.deepEqual(page.list(), ['Hello', 'Hi']);
   assert.equal(page.send.disabled, false);
@@ -278,4 +574,282 @@ test('Enter sends, but not with Shift or while an input method is in use', async
   assert.equal(page.press('Enter', { keyCode: 13 }), true);
   await page.sent;
   assert.deepEqual(page.list(), ['Hello', fixedReply]);
+
+  // Holding Enter repeats the key. The repeats neither send nor add a line break.
+  assert.equal(page.press('Enter', { repeat: true }), true);
+  assert.equal(page.sent, null);
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.list(), ['Hello', fixedReply]);
+  assert.equal(page.press('Enter', { repeat: true, shiftKey: true }), false);
+});
+
+test('serves the sidebar', async (t) => {
+  const base = await startApp(t);
+
+  const html = await (await fetch(base)).text();
+  assert.match(html, /<nav [^>]*aria-label="Chats"/);
+  assert.match(html, /<button id="new"[^>]*>New chat<\/button>/);
+  assert.match(html, /<ul id="chats"[^>]*><\/ul>/);
+});
+
+test('the sidebar lists saved chats and moves the latest to the top', async (t) => {
+  const base = await startApp(t);
+  await say(base, 'First');
+  await say(base, 'Second');
+  const page = await openPage(t, { base });
+  assert.deepEqual(page.sidebar(), ['Second', 'First']);
+  assert.deepEqual(page.list(), []);
+
+  await page.open('First');
+  await page.submit('More');
+  assert.deepEqual(page.sidebar(), ['First *', 'Second']);
+});
+
+test('clicking a chat shows its messages, and new ones go there', async (t) => {
+  const base = await startApp(t);
+  const first = await say(base, 'First');
+  await say(base, 'Second');
+  const page = await openPage(t, { base });
+
+  await page.open('Second');
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  await page.open('First');
+  assert.deepEqual(page.list(), ['First', fixedReply]);
+  assert.deepEqual(page.items.map((item) => item.className), ['you', 'nova']);
+  assert.deepEqual(page.sidebar(), ['Second', 'First *']);
+
+  await page.submit('More');
+  assert.deepEqual(page.list(), ['First', fixedReply, 'More', fixedReply]);
+  const saved = await (await fetch(`${base}/api/chats/${first.id}`)).json();
+  assert.equal(saved.messages.length, 4);
+});
+
+test('New chat starts empty and is saved with its first message', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  assert.deepEqual(page.sidebar(), ['First *']);
+
+  await page.newChat();
+  assert.deepEqual(page.list(), []);
+  assert.deepEqual(page.sidebar(), ['First']);
+  assert.equal(page.location.hash, '');
+  assert.equal((await listChats(page.base)).length, 1);
+
+  await page.submit('Second');
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+});
+
+test('reloading the page keeps the open chat', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  await page.submit('Second');
+
+  for (const { hash } of [page.location, { hash: '#1' }]) {
+    const reloaded = await openPage(t, { base: page.base, hash });
+    const title = hash === '#1' ? 'First' : 'Second';
+    assert.deepEqual(reloaded.list(), [title, fixedReply]);
+    assert.ok(reloaded.sidebar().includes(`${title} *`));
+  }
+  // The Back button changes the address too.
+  await page.go('#1');
+  assert.deepEqual(page.list(), ['First', fixedReply]);
+  await page.go('');
+  assert.deepEqual(page.list(), []);
+});
+
+test('an address with an unknown chat shows an error and a new chat', async (t) => {
+  const base = await startApp(t);
+  await say(base, 'First');
+
+  for (const hash of ['#99', '#abc', '#../chats', '#%']) {
+    const page = await openPage(t, { base, hash });
+    assert.match(page.error.textContent, /./, hash);
+    assert.equal(page.location.hash, '');
+    assert.deepEqual(page.list(), []);
+    assert.ok(page.sidebar().every((title) => !title.endsWith('*')));
+  }
+  const page = await openPage(t, { base, hash: '#99' });
+  await page.submit('Second');
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+});
+
+test('sending to a chat that another tab deleted keeps the text', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await send(page.base, 'DELETE', '/api/chats/1');
+
+  await page.submit('More');
+  assert.match(page.error.textContent, /no longer exists/);
+  assert.equal(page.message.value, 'More');
+
+  // A new chat keeps the text too, so it can be sent there.
+  await page.newChat();
+  assert.equal(page.message.value, 'More');
+  assert.deepEqual(page.sidebar(), []);
+});
+
+test('a chat that cannot be loaded stays in the address', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  const realFetch = page.fetch;
+
+  page.fetch = async () => { throw new TypeError('fetch failed'); };
+  await page.open('First');
+  assert.match(page.error.textContent, /reach/);
+  assert.equal(page.location.hash, '#1');
+  assert.deepEqual(page.sidebar(), ['First *']);
+
+  // Clicking it again tries again, even though the address stays the same.
+  page.fetch = realFetch;
+  await page.open('First');
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.list(), ['First', fixedReply]);
+});
+
+// Holds back the requests that match, until release is called.
+function holdBack(page, matches) {
+  const realFetch = page.fetch;
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  page.fetch = async (path, options) => {
+    const res = realFetch(path, options);
+    if (matches(path, options)) await released;
+    return res;
+  };
+  return release;
+}
+
+test('a reply that arrives after opening another chat stays in its own chat', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  await page.submit('Second');
+
+  let release = holdBack(page, (path) => path === '/api/chat');
+  let sending = page.submit('More');
+  await page.open('First');
+  release();
+  await sending;
+  assert.deepEqual(page.list(), ['First', fixedReply]);
+  assert.deepEqual(page.sidebar(), ['Second', 'First *']);
+  assert.equal(page.message.value, '');
+  await page.open('Second');
+  assert.deepEqual(page.list(), ['Second', fixedReply, 'More', fixedReply]);
+
+  // The same from a chat that isn't saved yet, when New chat is pressed.
+  await page.newChat();
+  release = holdBack(page, (path) => path === '/api/chat');
+  sending = page.submit('Third');
+  await page.newChat();
+  release();
+  await sending;
+  assert.deepEqual(page.list(), []);
+  assert.equal(page.location.hash, '');
+  assert.deepEqual(page.sidebar(), ['Third', 'Second', 'First']);
+});
+
+test('the last chat clicked is the one shown', async (t) => {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  await page.submit('Second');
+  await page.newChat();
+
+  const release = holdBack(page, (path) => path === '/api/chats/1');
+  const slow = page.open('First');
+  // Nothing can be sent until the chat has loaded.
+  await page.submit('Too early');
+  assert.equal(page.message.value, 'Too early');
+  await page.open('Second');
+  release();
+  await slow;
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+});
+
+test('the sidebar shows HTML in a name as plain text', async (t) => {
+  const page = await openPage(t);
+  const html = '<img src=x onerror="alert(1)">';
+  await page.submit(html);
+
+  assert.deepEqual(page.sidebar(), [`${html} *`]);
+  for (const part of page.chatRow(html)) assert.equal(part.innerHTML, undefined);
+});
+
+async function openPageWithTwoChats(t) {
+  const page = await openPage(t);
+  await page.submit('First');
+  await page.newChat();
+  await page.submit('Second');
+  page.requests = 0;
+  return page;
+}
+
+test('renames a chat from the sidebar', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  page.typedName = '  Plans  ';
+  await page.rename('First');
+  assert.deepEqual(page.asked, ['First']);
+  assert.deepEqual(page.sidebar(), ['Second *', 'Plans']);
+  assert.deepEqual((await listChats(page.base)).map((chat) => chat.title), ['Second', 'Plans']);
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+});
+
+test('deletes a chat from the sidebar', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  page.confirmed = true;
+  await page.remove('First');
+  assert.match(page.asked[0], /First/);
+  assert.deepEqual(page.sidebar(), ['Second *']);
+  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.equal((await listChats(page.base)).length, 1);
+});
+
+test('deleting the open chat goes to a new chat', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  page.confirmed = true;
+  await page.remove('Second');
+  assert.deepEqual(page.sidebar(), ['First']);
+  assert.deepEqual(page.list(), []);
+  assert.equal(page.location.hash, '');
+  assert.equal(page.error.textContent, '');
+
+  await page.submit('Third');
+  assert.deepEqual(page.sidebar(), ['Third *', 'First']);
+});
+
+test('cancelling a rename or a delete changes nothing', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  await page.rename('First');
+  await page.remove('First');
+  assert.equal(page.asked.length, 2);
+  assert.equal(page.requests, 0);
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+});
+
+test('the page shows why a rename or a delete was refused', async (t) => {
+  const page = await openPageWithTwoChats(t);
+
+  page.typedName = '  ';
+  await page.rename('First');
+  assert.match(page.error.textContent, /name/);
+  page.typedName = 'a'.repeat(101);
+  await page.rename('First');
+  assert.match(page.error.textContent, /100/);
+  assert.deepEqual(page.sidebar(), ['Second *', 'First']);
+
+  // Another tab deleted it. The sidebar catches up.
+  await send(page.base, 'DELETE', '/api/chats/1');
+  page.typedName = 'Plans';
+  await page.rename('First');
+  assert.match(page.error.textContent, /no longer exists/);
+  assert.deepEqual(page.sidebar(), ['Second *']);
 });

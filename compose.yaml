@@ -7,3 +7,10 @@ services:
     ports:
       # Localhost only. Set NOVA_PORT to use a different host port.
       - "127.0.0.1:${NOVA_PORT:-47820}:3000"
+    volumes:
+      # The saved chats. They stay when the container is rebuilt.
+      - data:/data
+
+volumes:
+  # No fixed "name:" here. scripts/verify would share the volume and delete the real chats.
+  data:

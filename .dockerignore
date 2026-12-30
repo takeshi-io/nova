@@ -1,3 +1,7 @@
 .git
 node_modules
 .env*
+# Saved chats
+data
+**/*.db
+**/*.db-*

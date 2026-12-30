@@ -1,7 +1,10 @@
 import { createServer } from 'node:http';
+import { openStore } from './store.js';
 
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_TITLE_LENGTH = 100;
+const LOCAL_NAMES = ['localhost', '127.0.0.1', '[::1]'];
 
 const page = `<!doctype html>
 <html lang="en">
@@ -12,35 +15,63 @@ const page = `<!doctype html>
     <style>
       :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
       * { box-sizing: border-box; }
-      body { display: flex; flex-direction: column; gap: 0.75rem; height: 100dvh; max-width: 42rem; margin: 0 auto; padding: 1rem; }
+      body { display: grid; grid-template-columns: 16rem minmax(0, 1fr); height: 100dvh; margin: 0; }
+      nav, main { display: flex; flex-direction: column; gap: 0.75rem; min-height: 0; padding: 1rem; }
+      nav { border-right: 1px solid GrayText; }
+      main { width: 100%; max-width: 42rem; margin: 0 auto; }
       h1 { margin: 0; font-size: 1.25rem; }
-      ul { flex: 1; display: flex; flex-direction: column; gap: 0.5rem; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
-      li { max-width: 80%; padding: 0.5rem 0.75rem; border: 1px solid GrayText; border-radius: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-      li.you { align-self: flex-end; background: Highlight; color: HighlightText; }
-      li.nova { align-self: flex-start; }
+      ul { flex: 1; display: flex; flex-direction: column; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+      #chats { gap: 0.25rem; }
+      #chats li { display: flex; align-items: center; flex-shrink: 0; }
+      #chats a { flex: 1; overflow: hidden; padding: 0.5rem; border-radius: 0.5rem; color: inherit; text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
+      #chats a:hover { text-decoration: underline; }
+      #chats a[aria-current] { background: Highlight; color: HighlightText; }
+      #chats button { padding: 0.25rem 0.5rem; border: 0; background: none; color: inherit; cursor: pointer; }
+      #messages { gap: 0.5rem; }
+      #messages li { max-width: 80%; padding: 0.5rem 0.75rem; border: 1px solid GrayText; border-radius: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+      #messages li.you { align-self: flex-end; background: Highlight; color: HighlightText; }
+      #messages li.nova { align-self: flex-start; }
       #error { margin: 0; color: light-dark(#b00020, #ff8a80); }
       #error:empty { display: none; }
       form { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; }
       label { grid-column: 1 / -1; }
       textarea, button { padding: 0.5rem 0.75rem; font: inherit; }
       textarea { resize: vertical; }
+      @media (max-width: 40rem) {
+        body { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+        nav { max-height: 35dvh; border-right: 0; border-bottom: 1px solid GrayText; }
+      }
     </style>
   </head>
   <body>
-    <h1>Nova</h1>
-    <ul id="messages" aria-label="Messages" aria-live="polite"></ul>
-    <p id="error" role="alert"></p>
-    <form id="chat">
-      <label for="message">Your message</label>
-      <textarea id="message" rows="2" autofocus></textarea>
-      <button id="send">Send</button>
-    </form>
+    <nav aria-label="Chats">
+      <h1>Nova</h1>
+      <button id="new" type="button">New chat</button>
+      <ul id="chats"></ul>
+    </nav>
+    <main>
+      <ul id="messages" aria-label="Messages" aria-live="polite"></ul>
+      <p id="error" role="alert"></p>
+      <form id="chat">
+        <label for="message">Your message</label>
+        <textarea id="message" rows="2" autofocus></textarea>
+        <button id="send">Send</button>
+      </form>
+    </main>
     <script>
       const form = document.getElementById('chat');
       const box = document.getElementById('message');
       const send = document.getElementById('send');
       const list = document.getElementById('messages');
       const error = document.getElementById('error');
+      const chatList = document.getElementById('chats');
+
+      let chats = [];
+      // The open chat, as text from the address. Empty for a new chat that isn't saved yet.
+      let openId = '';
+      let loading = false;
+      // Goes up each time a chat is opened, so an answer that arrives later can tell.
+      let view = 0;
 
       // textContent keeps any HTML in a message as plain text.
       function show(sender, text) {
@@ -50,48 +81,144 @@ const page = `<!doctype html>
         list.append(item);
       }
 
-      async function post(message) {
-        try {
-          const res = await fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message }),
+      function button(symbol, name, onClick) {
+        const item = document.createElement('button');
+        item.textContent = symbol;
+        item.title = name;
+        item.setAttribute('aria-label', name);
+        item.addEventListener('click', onClick);
+        return item;
+      }
+
+      function showChats() {
+        chatList.replaceChildren(...chats.map((chat) => {
+          const link = document.createElement('a');
+          link.href = '#' + chat.id;
+          link.textContent = chat.title;
+          link.title = chat.title;
+          if (String(chat.id) === openId) link.setAttribute('aria-current', 'page');
+          // Clicking the open chat doesn't change the address, but it must still load again:
+          // the last try may have failed.
+          link.addEventListener('click', () => {
+            if (location.hash === '#' + chat.id) return load();
           });
-          return await res.json();
+          const row = document.createElement('li');
+          row.append(
+            link,
+            button('✎', 'Rename ' + chat.title, () => rename(chat)),
+            button('✕', 'Delete ' + chat.title, () => remove(chat)),
+          );
+          return row;
+        }));
+      }
+
+      async function call(method, path, data) {
+        try {
+          const res = await fetch(path, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: data && JSON.stringify(data),
+          });
+          const answer = await res.json();
+          return res.status === 404 ? { ...answer, missing: true } : answer;
         } catch {
           return { error: "Nova can't be reached. Try again." };
         }
       }
 
+      // Shows the chat that the address names, and brings the sidebar up to date.
+      async function load() {
+        const current = ++view;
+        loading = true;
+        openId = location.hash.slice(1);
+        error.textContent = '';
+        showChats();
+        const [saved, opened] = await Promise.all([
+          call('GET', '/api/chats'),
+          openId ? call('GET', '/api/chats/' + encodeURIComponent(openId)) : { messages: [] },
+        ]);
+        if (current !== view) return;
+        loading = false;
+        if (opened.missing) {
+          openId = '';
+          history.replaceState(null, '', location.pathname);
+        }
+        error.textContent = opened.error ?? saved.error ?? '';
+        chats = saved.chats ?? chats;
+        showChats();
+        list.replaceChildren();
+        for (const { sender, text } of opened.messages ?? []) show(sender, text);
+        list.scrollTop = list.scrollHeight;
+        box.focus();
+      }
+
+      async function rename(chat) {
+        const title = prompt('New name for this chat', chat.title);
+        if (title === null) return;
+        const answer = await call('PATCH', '/api/chats/' + chat.id, { title });
+        await finishChange(answer);
+      }
+
+      async function remove(chat) {
+        if (!confirm('Delete "' + chat.title + '"? This cannot be undone.')) return;
+        const answer = await call('DELETE', '/api/chats/' + chat.id);
+        if (!answer.error && String(chat.id) === openId) history.replaceState(null, '', location.pathname);
+        await finishChange(answer);
+      }
+
+      // A missing chat was deleted in another tab, so the sidebar has to catch up as well.
+      async function finishChange(answer) {
+        if (!answer.error || answer.missing) await load();
+        if (answer.error) error.textContent = answer.error;
+      }
+
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        if (send.disabled) return;
+        if (send.disabled || loading) return;
         send.disabled = true;
         // Read-only while waiting, so nothing typed meanwhile is lost when the box is emptied.
         box.readOnly = true;
         const message = box.value;
-        const answer = await post(message);
+        const current = view;
+        const answer = await call('POST', '/api/chat', { message, chatId: openId ? Number(openId) : null });
+        send.disabled = false;
+        box.readOnly = false;
         if (answer.error) {
           error.textContent = answer.error;
         } else {
+          box.value = '';
+          // Another chat was opened meanwhile. The message is saved in the chat it was sent to.
+          if (current !== view) return load();
           error.textContent = '';
+          openId = String(answer.chat.id);
+          history.replaceState(null, '', '#' + openId);
+          chats = [answer.chat, ...chats.filter((chat) => chat.id !== answer.chat.id)];
+          showChats();
           show('you', message);
           show('nova', answer.reply);
           list.scrollTop = list.scrollHeight;
-          box.value = '';
         }
-        send.disabled = false;
-        box.readOnly = false;
         box.focus();
       });
+
+      document.getElementById('new').addEventListener('click', () => {
+        if (location.hash) history.pushState(null, '', location.pathname);
+        return load();
+      });
+
+      // Clicking a chat and the Back button both change the address.
+      addEventListener('hashchange', load);
 
       box.addEventListener('keydown', (event) => {
         // Enter that confirms a word in an input method must not send. Safari marks it with 229.
         const composing = event.isComposing || event.keyCode === 229;
         if (event.key !== 'Enter' || event.shiftKey || composing) return;
         event.preventDefault();
-        form.requestSubmit();
+        // Holding Enter repeats it. Only the first press sends.
+        if (!event.repeat) form.requestSubmit();
       });
+
+      load();
     </script>
   </body>
 </html>
@@ -125,38 +252,103 @@ async function readBody(req) {
   return size <= MAX_BODY_BYTES ? Buffer.concat(chunks).toString() : null;
 }
 
-function parseMessage(body) {
+// Returns undefined when the body isn't valid JSON.
+function parseJson(body) {
   try {
-    return JSON.parse(body)?.message;
+    return JSON.parse(body);
   } catch {
     return undefined;
   }
 }
 
-async function chat(req, res) {
-  if (req.method !== 'POST') {
-    return sendJson(res, 405, { error: 'Use POST to send a message.' }, { Allow: 'POST' });
-  }
+function refuseMethod(res, allow) {
+  sendJson(res, 405, { error: `Use ${allow} here.` }, { Allow: allow });
+}
+
+function refuseMissing(res) {
+  sendJson(res, 404, { error: 'That chat no longer exists.' });
+}
+
+async function chat(req, res, store) {
+  if (req.method !== 'POST') return refuseMethod(res, 'POST');
   const tooLong = { error: 'That message is too long. The limit is 4,000 characters.' };
   const body = await readBody(req);
   if (body === null) return sendJson(res, 413, tooLong);
 
-  const message = parseMessage(body);
+  const { message, chatId = null } = parseJson(body) ?? {};
   if (typeof message !== 'string') {
     return sendJson(res, 400, { error: 'Send JSON with a "message" text.' });
   }
   if (message.length > MAX_MESSAGE_LENGTH) return sendJson(res, 413, tooLong);
   if (message.trim() === '') return sendJson(res, 400, { error: 'Write a message first.' });
+  if (chatId !== null && !(Number.isInteger(chatId) && chatId > 0)) {
+    return sendJson(res, 400, { error: 'The "chatId" must be a positive whole number.' });
+  }
 
-  sendJson(res, 200, { reply: await reply(message) });
+  const answer = await reply(message);
+  const saved = store.add(chatId, message, answer);
+  if (!saved) return refuseMissing(res);
+  sendJson(res, 200, { reply: answer, chat: saved });
 }
 
-export function createApp() {
+async function rename(req, res, store, id) {
+  const tooLong = { error: 'That name is too long. The limit is 100 characters.' };
+  const body = await readBody(req);
+  if (body === null) return sendJson(res, 413, tooLong);
+
+  const { title } = parseJson(body) ?? {};
+  const name = typeof title === 'string' ? title.trim() : '';
+  if (name === '') return sendJson(res, 400, { error: 'Write a name for the chat.' });
+  // Counted by code point, like the automatic names, so an emoji is one.
+  if ([...name].length > MAX_TITLE_LENGTH) return sendJson(res, 413, tooLong);
+
+  const renamed = store.rename(id, name);
+  if (!renamed) return refuseMissing(res);
+  sendJson(res, 200, renamed);
+}
+
+async function savedChat(req, res, store, idText) {
+  if (!['GET', 'PATCH', 'DELETE'].includes(req.method)) return refuseMethod(res, 'GET, PATCH, DELETE');
+  if (!/^[1-9]\d*$/.test(idText)) return refuseMissing(res);
+  const id = Number(idText);
+  if (req.method === 'PATCH') return rename(req, res, store, id);
+  if (req.method === 'DELETE') {
+    return store.remove(id) ? sendJson(res, 200, { id }) : refuseMissing(res);
+  }
+  const found = store.get(id);
+  return found ? sendJson(res, 200, found) : refuseMissing(res);
+}
+
+// Other websites open in the same browser can send requests here too. The name check also
+// stops a site that points its own address at this computer to read the answers.
+function isFromNova({ headers: { host = '', origin } }) {
+  if (!LOCAL_NAMES.includes(host.replace(/:\d+$/, ''))) return false;
+  return origin === undefined || origin.replace(/^https?:\/\//, '') === host;
+}
+
+async function api(req, res, store, path) {
+  if (!isFromNova(req)) return sendJson(res, 403, { error: 'Open Nova on this computer to use it.' });
+  if (path === '/api/chat') return chat(req, res, store);
+  if (path === '/api/chats') {
+    if (req.method !== 'GET') return refuseMethod(res, 'GET');
+    return sendJson(res, 200, { chats: store.list() });
+  }
+  if (path.startsWith('/api/chats/')) {
+    return savedChat(req, res, store, path.slice('/api/chats/'.length));
+  }
+  sendJson(res, 404, { error: 'Not found' });
+}
+
+export function createApp(store = openStore(':memory:')) {
   return createServer((req, res) => {
     const path = req.url.split('?')[0];
-    if (path === '/api/chat') {
-      // Reading fails when the sender disconnects. Close only that connection.
-      chat(req, res).catch(() => res.destroy());
+    if (path.startsWith('/api/')) {
+      api(req, res, store, path).catch((error) => {
+        // Reading fails when the sender disconnects. Close only that connection.
+        if (!req.complete || res.headersSent) return res.destroy();
+        console.error(error);
+        sendJson(res, 500, { error: "Nova couldn't read or save your chats. Try again." });
+      });
       return;
     }
     const route = Object.hasOwn(routes, path) ? routes[path] : null;
