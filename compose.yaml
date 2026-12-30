@@ -7,6 +7,12 @@ services:
     ports:
       # Localhost only. Set NOVA_PORT to use a different host port.
       - "127.0.0.1:${NOVA_PORT:-47820}:3000"
+    environment:
+      # Ollama runs on the Mac itself, which has this name inside the container.
+      OLLAMA_URL: "${OLLAMA_URL:-http://host.docker.internal:11434}"
+      # When these are empty, Nova uses its own defaults.
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-}"
+      OLLAMA_NUM_CTX: "${OLLAMA_NUM_CTX:-}"
     volumes:
       # The saved chats. They stay when the container is rebuilt.
       - data:/data
