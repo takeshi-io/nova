@@ -11,8 +11,10 @@
 8. `CLAUDE.md`
 9. Checked in a real browser (Chromium) with Docker, in a separate Compose project on another port: sending, HTML as plain text, a held Enter, New chat, opening a chat, reload, Back, rename, cancelled and confirmed delete, a long list, a narrow window, light and dark. The chats were still there after the container was rebuilt and replaced.
 
+10. After the first review: clicking the open chat loads it again, for when the last try failed. The stand-in in the page tests now ignores an unchanged address, like a browser. A new test covers a page that disconnects halfway, because the older one uses the host name `nova`, which the new check refuses first.
+
 ## Next
-`sdlc verify`, the review, then the pull request.
+`sdlc verify`, the second review, then the pull request.
 
 ## Small assumptions
 - The buttons beside each chat are the symbols ✎ and ✕, named "Rename ..." and "Delete ..." for screen readers and on hover.

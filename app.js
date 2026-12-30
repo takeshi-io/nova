@@ -97,6 +97,11 @@ const page = `<!doctype html>
           link.textContent = chat.title;
           link.title = chat.title;
           if (String(chat.id) === openId) link.setAttribute('aria-current', 'page');
+          // Clicking the open chat doesn't change the address, but it must still load again:
+          // the last try may have failed.
+          link.addEventListener('click', () => {
+            if (location.hash === '#' + chat.id) return load();
+          });
           const row = document.createElement('li');
           row.append(
             link,

@@ -345,6 +345,26 @@ test('does not start when the database cannot be opened', async (t) => {
   assert.match(errors, /not a database/);
 });
 
+test('keeps running when the page disconnects halfway through a message', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const base = await startApp(t);
+  const { host, port } = new URL(base);
+
+  // With Nova's own host name, so the server is reading the message when the connection drops.
+  const socket = connect(port, '127.0.0.1');
+  await once(socket, 'connect');
+  socket.write(`POST /api/chat HTTP/1.1\r\nHost: ${host}\r\nContent-Length: 100\r\n\r\n{"mess`);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  socket.destroy();
+  await once(socket, 'close');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  assert.equal((await postChat(base, JSON.stringify({ message: 'Hello' }))).status, 200);
+  assert.equal((await listChats(base)).length, 1);
+  // A dropped connection is not a database error.
+  assert.equal(logged.mock.callCount(), 0);
+});
+
 test('serves the chat page', async (t) => {
   const base = await startApp(t);
 
@@ -399,11 +419,16 @@ async function openPage(t, { base, hash = '' } = {}) {
       link.textContent + (link['aria-current'] === 'page' ? ' *' : '')
     )),
     chatRow: (title) => chats.children.find(({ children: [link] }) => link.textContent === title).children,
-    go(address) {
+    // Like a browser, this only reports an address that is different.
+    async go(address) {
+      if (address === location.hash) return;
       location.hash = address;
-      return windowListeners.hashchange();
+      await windowListeners.hashchange();
     },
-    open: (title) => page.go(page.chatRow(title)[0].href),
+    open(title) {
+      const [link] = page.chatRow(title);
+      return Promise.all([link.listeners.click?.(), page.go(link.href)]);
+    },
     newChat: () => elements.new.listeners.click(),
     // What the person answers in the browser's boxes. null and false mean Cancel.
     typedName: null,
@@ -656,8 +681,9 @@ test('a chat that cannot be loaded stays in the address', async (t) => {
   assert.equal(page.location.hash, '#1');
   assert.deepEqual(page.sidebar(), ['First *']);
 
+  // Clicking it again tries again, even though the address stays the same.
   page.fetch = realFetch;
-  await page.go('#1');
+  await page.open('First');
   assert.equal(page.error.textContent, '');
   assert.deepEqual(page.list(), ['First', fixedReply]);
 });
