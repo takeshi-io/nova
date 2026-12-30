@@ -35,6 +35,64 @@ const page = `<!doctype html>
       <textarea id="message" rows="2" autofocus></textarea>
       <button id="send">Send</button>
     </form>
+    <script>
+      const form = document.getElementById('chat');
+      const box = document.getElementById('message');
+      const send = document.getElementById('send');
+      const list = document.getElementById('messages');
+      const error = document.getElementById('error');
+
+      // textContent keeps any HTML in a message as plain text.
+      function show(sender, text) {
+        const item = document.createElement('li');
+        item.className = sender;
+        item.textContent = text;
+        list.append(item);
+      }
+
+      async function post(message) {
+        try {
+          const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message }),
+          });
+          return await res.json();
+        } catch {
+          return { error: "Nova can't be reached. Try again." };
+        }
+      }
+
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (send.disabled) return;
+        send.disabled = true;
+        // Read-only while waiting, so nothing typed meanwhile is lost when the box is emptied.
+        box.readOnly = true;
+        const message = box.value;
+        const answer = await post(message);
+        if (answer.error) {
+          error.textContent = answer.error;
+        } else {
+          error.textContent = '';
+          show('you', message);
+          show('nova', answer.reply);
+          list.scrollTop = list.scrollHeight;
+          box.value = '';
+        }
+        send.disabled = false;
+        box.readOnly = false;
+        box.focus();
+      });
+
+      box.addEventListener('keydown', (event) => {
+        // Enter that confirms a word in an input method must not send. Safari marks it with 229.
+        const composing = event.isComposing || event.keyCode === 229;
+        if (event.key !== 'Enter' || event.shiftKey || composing) return;
+        event.preventDefault();
+        form.requestSubmit();
+      });
+    </script>
   </body>
 </html>
 `;

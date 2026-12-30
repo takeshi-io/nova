@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { connect } from 'node:net';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { createApp } from './app.js';
 
 test('serves the Nova page and the health check', async (t) => {
@@ -136,4 +137,145 @@ test('serves the chat page', async (t) => {
   assert.match(html, /<label for="message">[^<]+<\/label>/);
   assert.match(html, /<textarea id="message"[^>]*><\/textarea>/);
   assert.match(html, /<button id="send"[^>]*>Send<\/button>/);
+});
+
+// Runs the served page's script against a small stand-in for the browser's page objects.
+async function openPage(t) {
+  const base = await startApp(t);
+  const html = await (await fetch(base)).text();
+  const script = html.match(/<script>(.*)<\/script>/s)?.[1];
+  assert.ok(script, 'the page has a script');
+
+  const element = () => ({
+    textContent: '',
+    value: '',
+    children: [],
+    listeners: {},
+    append(...items) { this.children.push(...items); },
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+    focus() {},
+  });
+  const elements = {};
+  for (const [, id] of html.matchAll(/ id="([^"]+)"/g)) elements[id] = element();
+  const { chat, message, messages, send, error } = elements;
+  chat.requestSubmit = () => { page.sent = chat.listeners.submit({ preventDefault() {} }); };
+
+  const page = {
+    message,
+    send,
+    error,
+    sent: null,
+    requests: 0,
+    fetch: (path, options) => fetch(base + path, options),
+    list: () => messages.children.map((item) => item.textContent),
+    items: messages.children,
+    async submit(text) {
+      message.value = text;
+      chat.requestSubmit();
+      await page.sent;
+    },
+    press(key, extra = {}) {
+      let prevented = false;
+      page.sent = null;
+      message.listeners.keydown({ key, preventDefault() { prevented = true; }, ...extra });
+      return prevented;
+    },
+  };
+  runInNewContext(script, {
+    document: { getElementById: (id) => elements[id] ?? null, createElement: element },
+    fetch: (...args) => {
+      page.requests += 1;
+      return page.fetch(...args);
+    },
+  });
+  return page;
+}
+
+test('the page lists each message with its reply', async (t) => {
+  const page = await openPage(t);
+
+  await page.submit('Hello');
+  await page.submit('Two\nlines');
+  assert.deepEqual(page.list(), ['Hello', fixedReply, 'Two\nlines', fixedReply]);
+  assert.equal(page.message.value, '');
+  assert.equal(page.error.textContent, '');
+});
+
+test('the page shows a refusal and keeps the text', async (t) => {
+  const page = await openPage(t);
+
+  await page.submit('   ');
+  assert.equal(page.error.textContent, 'Write a message first.');
+  assert.equal(page.message.value, '   ');
+
+  const long = 'a'.repeat(4001);
+  await page.submit(long);
+  assert.match(page.error.textContent, /4,000/);
+  assert.equal(page.message.value, long);
+  assert.deepEqual(page.list(), []);
+
+  await page.submit('Hello');
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.list(), ['Hello', fixedReply]);
+});
+
+test('the page shows an error when the server cannot be reached', async (t) => {
+  const page = await openPage(t);
+  const realFetch = page.fetch;
+
+  page.fetch = async () => { throw new TypeError('fetch failed'); };
+  await page.submit('Hello');
+  assert.match(page.error.textContent, /reach/);
+  assert.equal(page.message.value, 'Hello');
+  assert.deepEqual(page.list(), []);
+
+  // The page still works once the server is back.
+  page.fetch = realFetch;
+  await page.submit('Hello');
+  assert.equal(page.error.textContent, '');
+  assert.deepEqual(page.list(), ['Hello', fixedReply]);
+});
+
+test('the page shows HTML as plain text', async (t) => {
+  const page = await openPage(t);
+  const html = '<img src=x onerror="alert(1)">';
+
+  page.fetch = async () => Response.json({ reply: html });
+  await page.submit(html);
+  assert.deepEqual(page.list(), [html, html]);
+  for (const item of page.items) assert.equal(item.innerHTML, undefined);
+});
+
+test('the page ignores a second send while one is waiting', async (t) => {
+  const page = await openPage(t);
+  let answer;
+  page.fetch = () => new Promise((resolve) => { answer = resolve; });
+
+  const first = page.submit('Hello');
+  assert.equal(page.send.disabled, true);
+  await page.submit('Hello');
+  page.press('Enter');
+  await page.sent;
+  assert.equal(page.requests, 1);
+
+  answer(Response.json({ reply: 'Hi' }));
+  await first;
+  assert.deepEqual(page.list(), ['Hello', 'Hi']);
+  assert.equal(page.send.disabled, false);
+});
+
+test('Enter sends, but not with Shift or while an input method is in use', async (t) => {
+  const page = await openPage(t);
+  page.message.value = 'Hello';
+
+  assert.equal(page.press('a'), false);
+  assert.equal(page.press('Enter', { shiftKey: true }), false);
+  assert.equal(page.press('Enter', { isComposing: true }), false);
+  // Safari reports the confirming Enter this way.
+  assert.equal(page.press('Enter', { keyCode: 229 }), false);
+  assert.equal(page.requests, 0);
+
+  assert.equal(page.press('Enter', { keyCode: 13 }), true);
+  await page.sent;
+  assert.deepEqual(page.list(), ['Hello', fixedReply]);
 });
