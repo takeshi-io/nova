@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createApp } from './app.js';
@@ -294,6 +298,51 @@ test('refuses requests that come from other websites', async (t) => {
   }
   // The container's health check may use any name.
   assert.equal(await statusFor(base, '/health', { Host: 'evil.example' }), 200);
+});
+
+// Runs the real server.js in its own process.
+function startServer(t, dbPath) {
+  const server = spawn(process.execPath, [join(import.meta.dirname, 'server.js')], {
+    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', DB_PATH: dbPath },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => server.kill('SIGKILL'));
+  return server;
+}
+
+function temporaryFolder(t) {
+  const folder = mkdtempSync(join(tmpdir(), 'nova-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  return folder;
+}
+
+test('keeps the chats when the server restarts', async (t) => {
+  const dbPath = join(temporaryFolder(t), 'data', 'nova.db');
+  const start = async () => {
+    const server = startServer(t, dbPath);
+    const [line] = await once(server.stdout, 'data');
+    return { server, base: String(line).match(/http:\S+/)[0] };
+  };
+
+  const before = await start();
+  const chat = await say(before.base, 'Hello');
+  before.server.kill('SIGTERM');
+  assert.deepEqual(await once(before.server, 'exit'), [0, null]);
+
+  const after = await start();
+  assert.deepEqual(await listChats(after.base), [chat]);
+});
+
+test('does not start when the database cannot be opened', async (t) => {
+  const dbPath = join(temporaryFolder(t), 'nova.db');
+  writeFileSync(dbPath, 'This is not a database. '.repeat(100));
+
+  const server = startServer(t, dbPath);
+  let errors = '';
+  server.stderr.on('data', (data) => { errors += data; });
+  const [code] = await once(server, 'close');
+  assert.equal(code, 1);
+  assert.match(errors, /not a database/);
 });
 
 test('serves the chat page', async (t) => {

@@ -33,3 +33,25 @@ docker compose run --rm -T web sh -c '
   echo "Error: /health did not answer within 10 seconds"
   exit 1
 '
+
+echo "::sdlc::step history"
+# Saves a chat in one container and looks for it in a new one. Only the volume is shared.
+request_in_new_container() {
+  docker compose run --rm -T web sh -c '
+    node server.js >/dev/null &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 1
+      wget -qO /dev/null http://127.0.0.1:3000/health && break
+    done
+    wget -qO- "$@"
+  ' sh "$@"
+}
+# A new name each time, so a chat left by an interrupted run can't pass the check.
+chat="history-$(date +%s)-$$"
+request_in_new_container --header 'Content-Type: application/json' \
+  --post-data "{\"message\":\"$chat\"}" http://127.0.0.1:3000/api/chat
+chats=$(request_in_new_container http://127.0.0.1:3000/api/chats)
+case "$chats" in
+  *"$chat"*) echo "The chat is still there in a new container" ;;
+  *) echo "Error: the chat is missing in a new container: $chats"; exit 1 ;;
+esac
