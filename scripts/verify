@@ -7,14 +7,30 @@
 #                       problems. Anything else counts as a code failure.
 #   ::sdlc::step NAME   a check. A failure here counts as a code failure.
 #
-# Rules: publish no ports, and clean up only this run's own Compose project.
+# Rules: publish no ports, and clean up only this run's own Compose project and files.
 set -e
 cd "$(dirname "$0")/.."
 
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-nova-verify}"
-trap 'docker compose down --volumes --remove-orphans' EXIT
+
+# Made-up database files. The private-files check proves that Git and the image leave them out.
+decoys=(
+  verify-decoy.db verify-decoy.db-wal verify-decoy.db-shm verify-decoy.db-journal
+  data/verify-decoy.db data/verify-decoy.db-wal data/verify-decoy.db-shm data/verify-decoy.db-journal
+)
+cleanup() {
+  # By exact name, so a real database is never touched. The folder goes only when it is empty.
+  rm -f "${decoys[@]}"
+  rmdir data 2>/dev/null || true
+  docker compose down --volumes --remove-orphans
+}
+trap cleanup EXIT
 
 echo "::sdlc::setup"
+mkdir -p data
+for decoy in "${decoys[@]}"; do
+  echo "Made up by scripts/verify" > "$decoy"
+done
 docker compose build
 
 # "docker compose run" does not publish the ports in compose.yaml.
@@ -33,6 +49,22 @@ docker compose run --rm -T web sh -c '
   echo "Error: /health did not answer within 10 seconds"
   exit 1
 '
+
+echo "::sdlc::step private-files"
+# Everything that Git tracks or would add.
+in_git=$(git ls-files --cached --others --exclude-standard -- data '*.db' '*.db-*')
+if [ -n "$in_git" ]; then
+  echo "Error: Git does not leave out these database files:" $in_git
+  exit 1
+fi
+# -xdev skips the volume, which is not part of the image.
+in_image=$(docker compose run --rm -T --user root web \
+  find / -xdev '(' -name '*.db' -o -name '*.db-*' -o -path /app/data ')')
+if [ -n "$in_image" ]; then
+  echo "Error: the image contains these database files:" $in_image
+  exit 1
+fi
+echo "No database files in Git or in the image"
 
 echo "::sdlc::step history"
 # Saves a chat in one container and looks for it in a new one. Only the volume is shared.
