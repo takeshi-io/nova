@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createApp } from './app.js';
+import { piece, startFakeOllama } from './fake-ollama.js';
 import { openStore } from './store.js';
 
 test('serves the Nova page and the health check', async (t) => {
@@ -545,14 +546,38 @@ test('stopping Nova ends every running answer', async (t) => {
   assert.equal((await listChats(base)).length, 2);
 });
 
-// Runs the real server.js in its own process.
-function startServer(t, dbPath, folder = import.meta.dirname) {
+// Runs the real server.js in its own process. Without an address for Ollama it gets one where
+// nothing listens, never the real one.
+function startServer(t, dbPath, { folder = import.meta.dirname, ollama, ...settings } = {}) {
   const server = spawn(process.execPath, [join(folder, 'server.js')], {
-    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', DB_PATH: dbPath },
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      DB_PATH: dbPath,
+      OLLAMA_URL: ollama?.url ?? 'http://127.0.0.1:1',
+      OLLAMA_MODEL: '',
+      OLLAMA_NUM_CTX: '',
+      ...settings,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
+    // So a server that should have stopped fails its test instead of hanging the run.
+    timeout: 15_000,
+    killSignal: 'SIGKILL',
   });
   t.after(() => server.kill('SIGKILL'));
   return server;
+}
+
+async function addressOf(server) {
+  const [line] = await once(server.stdout, 'data');
+  return String(line).match(/http:\S+/)[0];
+}
+
+async function startOllama(t, respond) {
+  const ollama = await startFakeOllama({ respond });
+  t.after(() => ollama.close());
+  return ollama;
 }
 
 function temporaryFolder(t) {
@@ -563,10 +588,10 @@ function temporaryFolder(t) {
 
 test('keeps the chats when the server restarts', async (t) => {
   const dbPath = join(temporaryFolder(t), 'data', 'nova.db');
+  const ollama = await startOllama(t);
   const start = async () => {
-    const server = startServer(t, dbPath);
-    const [line] = await once(server.stdout, 'data');
-    return { server, base: String(line).match(/http:\S+/)[0] };
+    const server = startServer(t, dbPath, { ollama });
+    return { server, base: await addressOf(server) };
   };
 
   const before = await start();
@@ -581,13 +606,13 @@ test('keeps the chats when the server restarts', async (t) => {
 test('uses the default database when DB_PATH is empty', async (t) => {
   // The default is next to server.js, so a copy keeps this test away from the real database.
   const folder = temporaryFolder(t);
-  for (const file of ['package.json', 'app.js', 'server.js', 'store.js']) {
+  for (const file of ['package.json', 'app.js', 'ollama.js', 'server.js', 'store.js']) {
     copyFileSync(join(import.meta.dirname, file), join(folder, file));
   }
+  const ollama = await startOllama(t);
   const start = async () => {
-    const server = startServer(t, '', folder);
-    const [line] = await once(server.stdout, 'data');
-    return { server, base: String(line).match(/http:\S+/)[0] };
+    const server = startServer(t, '', { folder, ollama });
+    return { server, base: await addressOf(server) };
   };
 
   const before = await start();
@@ -598,6 +623,69 @@ test('uses the default database when DB_PATH is empty', async (t) => {
 
   const after = await start();
   assert.deepEqual(await listChats(after.base), [chat]);
+});
+
+test('asks Ollama with the settings', async (t) => {
+  const ollama = await startOllama(t);
+  for (const [settings, model, contextLength] of [
+    [{}, 'qwen3.5:4b', 8192],
+    [{ OLLAMA_MODEL: 'other', OLLAMA_NUM_CTX: '4096' }, 'other', 4096],
+  ]) {
+    const base = await addressOf(startServer(t, ':memory:', { ollama, ...settings }));
+    const lines = await linesOf(await postChat(base, JSON.stringify({ message: 'Hello' })));
+    assert.deepEqual(lines.at(-1), { reply: fakeReply, chat: { id: 1, title: 'Hello' }, end: 'done' });
+    const request = ollama.requests.at(-1);
+    assert.equal(request.model, model);
+    assert.equal(request.options.num_ctx, contextLength);
+    assert.equal(request.think, false);
+  }
+});
+
+test('starts without Ollama, and says so when a message is sent', async (t) => {
+  const base = await addressOf(startServer(t, ':memory:'));
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  await assertRefused(await postChat(base, JSON.stringify({ message: 'Hello' })), 503, /can't reach Ollama/);
+});
+
+test('does not start with a wrong setting', async (t) => {
+  await Promise.all([['OLLAMA_URL', 'localhost:11434'], ['OLLAMA_NUM_CTX', '100']].map(async ([name, value]) => {
+    const folder = temporaryFolder(t);
+    const server = startServer(t, join(folder, 'nova.db'), { [name]: value });
+    let errors = '';
+    server.stderr.on('data', (data) => { errors += data; });
+    const [code] = await once(server, 'close');
+    assert.equal(code, 1);
+    assert.match(errors, new RegExp(name));
+    assert.equal(existsSync(join(folder, 'nova.db')), false);
+  }));
+});
+
+test('saves what was written when Nova is stopped in the middle of an answer', async (t) => {
+  // npm passes Ctrl+C on, so Nova can get it twice.
+  await Promise.all([['SIGTERM'], ['SIGINT', 'SIGINT']].map(async (signals) => {
+    const dbPath = join(temporaryFolder(t), 'nova.db');
+    const ollama = await startOllama(t, (body, res) => res.write(piece('Once upon')));
+    const server = startServer(t, dbPath, { ollama });
+    const base = await addressOf(server);
+    // This sender never finishes, which must not keep Nova from stopping.
+    const stuck = connect(new URL(base).port, '127.0.0.1');
+    stuck.on('error', () => {});
+    await once(stuck, 'connect');
+    stuck.write(`POST /api/chat HTTP/1.1\r\nHost: ${new URL(base).host}\r\nContent-Length: 100\r\n\r\n{"mess`);
+
+    const res = await postChat(base, JSON.stringify({ message: 'Hello' }));
+    const started = Date.now();
+    for (const signal of signals) server.kill(signal);
+    const chat = { id: 1, title: 'Hello' };
+    assert.deepEqual((await linesOf(res)).at(-1), { reply: 'Once upon', chat, end: 'stopped' });
+    assert.deepEqual(await once(server, 'exit'), [0, null]);
+    assert.ok(Date.now() - started < 5000);
+    assert.equal(await ollama.cutOff[0], true);
+
+    const store = openStore(dbPath);
+    assert.deepEqual(store.get(1).messages.map(({ text }) => text), ['Hello', 'Once upon']);
+    store.close();
+  }));
 });
 
 test('does not start when the database cannot be opened', async (t) => {
