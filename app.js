@@ -4,6 +4,7 @@ import { openStore } from './store.js';
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TITLE_LENGTH = 100;
+const MAX_ANSWER_ID_LENGTH = 100;
 const LOCAL_NAMES = ['localhost', '127.0.0.1', '[::1]'];
 
 const page = `<!doctype html>
@@ -255,14 +256,22 @@ const routes = {
   '/health': ['application/json', JSON.stringify({ status: 'ok' })],
 };
 
-// The only place that makes replies. Swap this for the real AI. It may be async.
-function reply(message) {
-  return "I can't answer questions yet, but your message arrived.";
-}
-
 function sendJson(res, status, data, headers = {}) {
   res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
   res.end(JSON.stringify(data));
+}
+
+// An answer is sent as one JSON object per line. The status goes out with the first line.
+function sendLine(res, data) {
+  if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+  res.write(`${JSON.stringify(data)}\n`);
+}
+
+// The end of any request. After the first line of an answer, it becomes the last line.
+function finish(res, status, data) {
+  if (!res.headersSent) return sendJson(res, status, data);
+  sendLine(res, data);
+  res.end();
 }
 
 // Returns null when the body is too big. The rest is still read, but thrown away:
@@ -292,16 +301,22 @@ function refuseMethod(res, allow) {
 }
 
 function refuseMissing(res) {
-  sendJson(res, 404, { error: 'That chat no longer exists.' });
+  finish(res, 404, { error: 'That chat no longer exists.' });
 }
 
-async function chat(req, res, store) {
+const isAnswerId = (id) => typeof id === 'string' && id !== '' && id.length <= MAX_ANSWER_ID_LENGTH;
+
+function refuseAnswerId(res) {
+  sendJson(res, 400, { error: `The "answerId" must be a new text of 1 to ${MAX_ANSWER_ID_LENGTH} characters.` });
+}
+
+async function chat(req, res, { store, answer, running, stopping }) {
   if (req.method !== 'POST') return refuseMethod(res, 'POST');
   const tooLong = { error: 'That message is too long. The limit is 4,000 characters.' };
   const body = await readBody(req);
   if (body === null) return sendJson(res, 413, tooLong);
 
-  const { message, chatId = null } = parseJson(body) ?? {};
+  const { message, chatId = null, answerId } = parseJson(body) ?? {};
   if (typeof message !== 'string') {
     return sendJson(res, 400, { error: 'Send JSON with a "message" text.' });
   }
@@ -311,10 +326,50 @@ async function chat(req, res, store) {
     return sendJson(res, 400, { error: 'The "chatId" must be a positive whole number.' });
   }
 
-  const answer = await reply(message);
-  const saved = store.add(chatId, message, answer);
+  if (answerId !== undefined && (!isAnswerId(answerId) || running.has(answerId))) return refuseAnswerId(res);
+
+  const earlier = chatId === null ? [] : store.get(chatId)?.messages;
+  if (!earlier) return refuseMissing(res);
+
+  const stop = new AbortController();
+  // The page was closed or reloaded. After a finished answer this does nothing.
+  res.on('close', () => stop.abort());
+  if (answerId !== undefined) running.set(answerId, stop);
+  const signal = AbortSignal.any([stop.signal, stopping]);
+  let reply = '';
+  let end = 'stopped';
+  try {
+    for await (const part of answer([...earlier, { sender: 'you', text: message }], signal)) {
+      if (part.end) end = part.end;
+      else {
+        reply += part.text;
+        sendLine(res, { text: part.text });
+      }
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      // Without a status it is a bug, not one of the known problems.
+      if (!error.status) throw error;
+      if (error.reason) console.error(`Ollama: ${error.reason}`);
+      return finish(res, error.status, { error: error.message });
+    }
+  } finally {
+    running.delete(answerId);
+  }
+  // Stopped before the first text, so there is nothing to save.
+  if (reply === '') return sendJson(res, 200, { stopped: true });
+  const saved = store.add(chatId, message, reply);
   if (!saved) return refuseMissing(res);
-  sendJson(res, 200, { reply: answer, chat: saved });
+  finish(res, 200, { reply, chat: saved, end });
+}
+
+async function stopAnswer(req, res, { running }) {
+  if (req.method !== 'POST') return refuseMethod(res, 'POST');
+  const { answerId } = parseJson(await readBody(req)) ?? {};
+  if (!isAnswerId(answerId)) return refuseAnswerId(res);
+  const stop = running.get(answerId);
+  stop?.abort();
+  sendJson(res, 200, { stopped: Boolean(stop) });
 }
 
 async function rename(req, res, store, id) {
@@ -352,9 +407,11 @@ function isFromNova({ headers: { host = '', origin } }) {
   return origin === undefined || origin.replace(/^https?:\/\//, '') === host;
 }
 
-async function api(req, res, store, path) {
+async function api(req, res, nova, path) {
+  const { store } = nova;
   if (!isFromNova(req)) return sendJson(res, 403, { error: 'Open Nova on this computer to use it.' });
-  if (path === '/api/chat') return chat(req, res, store);
+  if (path === '/api/chat') return chat(req, res, nova);
+  if (path === '/api/chat/stop') return stopAnswer(req, res, nova);
   if (path === '/api/chats') {
     if (req.method !== 'GET') return refuseMethod(res, 'GET');
     return sendJson(res, 200, { chats: store.list() });
@@ -365,15 +422,21 @@ async function api(req, res, store, path) {
   sendJson(res, 404, { error: 'Not found' });
 }
 
-export function createApp(store = openStore(':memory:')) {
+// answer(messages, signal) makes the answers, like the one from createAnswerer in ollama.js. There
+// is no default, so the tests can't reach the real Ollama by accident. When the stopping signal is
+// aborted, every running answer ends as if the person had stopped it.
+export function createApp(store = openStore(':memory:'), answer, stopping = new AbortController().signal) {
+  // The answers being written, by answerId.
+  const running = new Map();
+  const nova = { store, answer, running, stopping };
   return createServer((req, res) => {
     const path = req.url.split('?')[0];
     if (path.startsWith('/api/')) {
-      api(req, res, store, path).catch((error) => {
+      api(req, res, nova, path).catch((error) => {
         // Reading fails when the sender disconnects. Close only that connection.
-        if (!req.complete || res.headersSent) return res.destroy();
+        if (!req.complete) return res.destroy();
         console.error(error);
-        sendJson(res, 500, { error: "Nova couldn't read or save your chats. Try again." });
+        finish(res, 500, { error: "Nova couldn't read or save your chats. Try again." });
       });
       return;
     }

@@ -27,10 +27,16 @@ test('serves the Nova page and the health check', async (t) => {
   assert.deepEqual(await health.json(), { status: 'ok' });
 });
 
-const fixedReply = "I can't answer questions yet, but your message arrived.";
+const fakeReply = 'This answer is made up.';
 
-async function startApp(t, store) {
-  const server = createApp(store).listen(0, '127.0.0.1');
+async function* fakeAnswer() {
+  yield { text: 'This answer ' };
+  yield { text: 'is made up.' };
+  yield { end: 'done' };
+}
+
+async function startApp(t, store, answer = fakeAnswer, stopping) {
+  const server = createApp(store, answer, stopping).listen(0, '127.0.0.1');
   t.after(() => {
     server.close();
     // Without this, a request that never gets an answer would hang the test run.
@@ -48,13 +54,19 @@ function postChat(base, body) {
   });
 }
 
-test('answers a chat message with the fixed reply', async (t) => {
+const linesOf = async (res) => (await res.text()).trim().split('\n').map((line) => JSON.parse(line));
+
+test('answers a chat message piece by piece, then says what was saved', async (t) => {
   const base = await startApp(t);
 
   const res = await postChat(base, JSON.stringify({ message: 'Hello' }));
   assert.equal(res.status, 200);
-  assert.equal(res.headers.get('content-type'), 'application/json');
-  assert.deepEqual(await res.json(), { reply: fixedReply, chat: { id: 1, title: 'Hello' } });
+  assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+  assert.deepEqual(await linesOf(res), [
+    { text: 'This answer ' },
+    { text: 'is made up.' },
+    { reply: fakeReply, chat: { id: 1, title: 'Hello' }, end: 'done' },
+  ]);
 });
 
 test('only accepts POST on the chat route', async (t) => {
@@ -143,7 +155,7 @@ function send(base, method, path, data) {
 }
 
 async function say(base, message, chatId) {
-  return (await (await send(base, 'POST', '/api/chat', { message, chatId })).json()).chat;
+  return (await linesOf(await send(base, 'POST', '/api/chat', { message, chatId }))).at(-1).chat;
 }
 
 const listChats = async (base) => (await (await fetch(`${base}/api/chats`)).json()).chats;
@@ -165,9 +177,9 @@ test('saves chats, lists them newest first and opens one', async (t) => {
     ...first,
     messages: [
       { sender: 'you', text: 'First' },
-      { sender: 'nova', text: fixedReply },
+      { sender: 'nova', text: fakeReply },
       { sender: 'you', text: 'More' },
-      { sender: 'nova', text: fixedReply },
+      { sender: 'nova', text: fakeReply },
     ],
   });
 });
@@ -256,7 +268,9 @@ test('answers with an error when the database fails, and keeps running', async (
 
   await assertRefused(await fetch(`${base}/api/chats`), 500, /./);
   await assertRefused(await fetch(`${base}/api/chats/1`), 500, /./);
-  await assertRefused(await send(base, 'POST', '/api/chat', { message: 'Hello' }), 500, /./);
+  // A new chat is saved after its answer, so this error comes last.
+  const lines = await linesOf(await send(base, 'POST', '/api/chat', { message: 'Hello' }));
+  assert.deepEqual(lines.at(-1), { error: "Nova couldn't read or save your chats. Try again." });
   assert.equal(logged.mock.callCount(), 3);
   assert.equal((await fetch(`${base}/health`)).status, 200);
 });
@@ -298,6 +312,237 @@ test('refuses requests that come from other websites', async (t) => {
   }
   // The container's health check may use any name.
   assert.equal(await statusFor(base, '/health', { Host: 'evil.example' }), 200);
+});
+
+// An answer that the test writes itself. It stops like the real one.
+function controlledAnswer() {
+  const asked = [];
+  async function* answer(messages, signal) {
+    const parts = [];
+    let wake = () => {};
+    const add = (part) => { parts.push(part); wake(); };
+    signal.addEventListener('abort', () => wake());
+    asked.push({ messages, signal, write: (text) => add({ text }), end: (how = 'done') => add({ end: how }), fail: add });
+    for (;;) {
+      if (signal.aborted) throw signal.reason;
+      if (parts.length === 0) await new Promise((resolve) => { wake = resolve; });
+      else {
+        const part = parts.shift();
+        if (part instanceof Error) throw part;
+        yield part;
+        if (part.end) return;
+      }
+    }
+  }
+  return { answer, asked };
+}
+
+async function until(condition) {
+  for (let i = 0; i < 400; i += 1) {
+    if (await condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail(`waited too long for ${condition}`);
+}
+
+const pause = (time) => new Promise((resolve) => setTimeout(resolve, time));
+
+test('waits for a slow reply', async (t) => {
+  const { answer, asked } = controlledAnswer();
+  const base = await startApp(t, undefined, answer);
+
+  let answered = false;
+  const sending = postChat(base, JSON.stringify({ message: 'Hello' })).then((res) => {
+    answered = true;
+    return res;
+  });
+  await until(() => asked.length === 1);
+  await pause(300);
+  assert.equal(answered, false);
+  assert.deepEqual(await listChats(base), []);
+
+  asked[0].write('Slow, ');
+  const res = await sending;
+  await pause(300);
+  asked[0].write('but complete.');
+  asked[0].end();
+  assert.deepEqual((await linesOf(res)).at(-1), {
+    reply: 'Slow, but complete.', chat: { id: 1, title: 'Hello' }, end: 'done',
+  });
+});
+
+test('sends each piece on before the answer ends', async (t) => {
+  const { answer, asked } = controlledAnswer();
+  const base = await startApp(t, undefined, answer);
+
+  const sending = postChat(base, JSON.stringify({ message: 'Hello' }));
+  await until(() => asked.length === 1);
+  asked[0].write('One ');
+  const reader = (await sending).body.pipeThrough(new TextDecoderStream()).getReader();
+  assert.equal((await reader.read()).value, '{"text":"One "}\n');
+  asked[0].write('two');
+  assert.equal((await reader.read()).value, '{"text":"two"}\n');
+  asked[0].end('length');
+  assert.deepEqual(JSON.parse((await reader.read()).value), {
+    reply: 'One two', chat: { id: 1, title: 'Hello' }, end: 'length',
+  });
+  assert.equal((await reader.read()).done, true);
+});
+
+test('gives the model the saved messages and the new one', async (t) => {
+  const seen = [];
+  const base = await startApp(t, undefined, (messages) => {
+    seen.push(messages);
+    return fakeAnswer();
+  });
+  await say(base, 'Other chat');
+  const { id } = await say(base, 'First');
+  await say(base, 'More', id);
+  assert.deepEqual(seen.map((messages) => messages.map(({ sender, text }) => [sender, text])), [
+    [['you', 'Other chat']],
+    [['you', 'First']],
+    [['you', 'First'], ['nova', fakeReply], ['you', 'More']],
+  ]);
+});
+
+const problem = (status, message, reason) => Object.assign(new Error(message), { status, reason });
+
+test('passes on why there is no answer, and saves nothing', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const { answer, asked } = controlledAnswer();
+  const base = await startApp(t, undefined, answer);
+
+  let sending = postChat(base, JSON.stringify({ message: 'Hello' }));
+  await until(() => asked.length === 1);
+  asked[0].fail(problem(503, 'Ollama is off.'));
+  await assertRefused(await sending, 503, /^Ollama is off\.$/);
+  assert.equal(logged.mock.callCount(), 0);
+
+  // After the first text the status is already sent.
+  sending = postChat(base, JSON.stringify({ message: 'Hello' }));
+  await until(() => asked.length === 2);
+  asked[1].write('Half');
+  asked[1].fail(problem(502, 'It broke.', 'out of memory'));
+  assert.deepEqual(await linesOf(await sending), [{ text: 'Half' }, { error: 'It broke.' }]);
+  assert.match(String(logged.mock.calls[0].arguments), /out of memory/);
+  assert.deepEqual(await listChats(base), []);
+});
+
+test('stops an answer and keeps what was written', async (t) => {
+  const { answer, asked } = controlledAnswer();
+  const base = await startApp(t, undefined, answer);
+  const stop = async (answerId) => (await send(base, 'POST', '/api/chat/stop', { answerId })).json();
+
+  let sending = send(base, 'POST', '/api/chat', { message: 'Hello', answerId: 'a' });
+  await until(() => asked.length === 1);
+  assert.deepEqual(await stop('b'), { stopped: false });
+  asked[0].write('Once upon');
+  const res = await sending;
+  assert.deepEqual(await stop('a'), { stopped: true });
+  const chat = { id: 1, title: 'Hello' };
+  assert.deepEqual(await linesOf(res), [{ text: 'Once upon' }, { reply: 'Once upon', chat, end: 'stopped' }]);
+  assert.equal(asked[0].signal.aborted, true);
+  // It has ended, so there is nothing left to stop, and its id can be used again.
+  assert.deepEqual(await stop('a'), { stopped: false });
+
+  // Before the first text there is nothing to save.
+  sending = send(base, 'POST', '/api/chat', { message: 'More', chatId: 1, answerId: 'a' });
+  await until(() => asked.length === 2);
+  await stop('a');
+  const early = await sending;
+  assert.equal(early.status, 200);
+  assert.deepEqual(await early.json(), { stopped: true });
+  assert.deepEqual((await (await fetch(`${base}/api/chats/1`)).json()).messages, [
+    { sender: 'you', text: 'Hello' }, { sender: 'nova', text: 'Once upon' },
+  ]);
+});
+
+test('refuses a bad answer id and other requests to stop', async (t) => {
+  const { answer, asked } = controlledAnswer();
+  const base = await startApp(t, undefined, answer);
+
+  for (const answerId of ['', 'a'.repeat(101), 5, null, {}, []]) {
+    await assertRefused(await send(base, 'POST', '/api/chat', { message: 'Hello', answerId }), 400, /answerId/);
+    await assertRefused(await send(base, 'POST', '/api/chat/stop', { answerId }), 400, /answerId/);
+  }
+  for (const data of [undefined, null, {}, { answerId: 'a', extra: 'a'.repeat(70_000) }]) {
+    await assertRefused(await send(base, 'POST', '/api/chat/stop', data), 400, /answerId/);
+  }
+  const get = await fetch(`${base}/api/chat/stop`);
+  assert.equal(get.headers.get('allow'), 'POST');
+  await assertRefused(get, 405, /./);
+  const { host } = new URL(base);
+  assert.equal(await statusFor(base, '/api/chat/stop', { Host: host, Origin: 'http://evil.example' }, 'POST'), 403);
+  assert.equal(asked.length, 0);
+
+  // The same id twice at once: Stop wouldn't know which one is meant.
+  const sending = send(base, 'POST', '/api/chat', { message: 'Hello', answerId: 'a'.repeat(100) });
+  await until(() => asked.length === 1);
+  await assertRefused(await send(base, 'POST', '/api/chat', { message: 'Hello', answerId: 'a'.repeat(100) }), 400, /answerId/);
+  asked[0].write('Hi');
+  asked[0].end();
+  assert.equal((await linesOf(await sending)).at(-1).reply, 'Hi');
+});
+
+test('a page that goes away stops its answer, and what was written is saved', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const { answer, asked } = controlledAnswer();
+  const base = await startApp(t, undefined, answer);
+
+  for (const text of ['', 'Once upon']) {
+    const page = new AbortController();
+    const sending = fetch(`${base}/api/chat`, {
+      method: 'POST', body: JSON.stringify({ message: `Then ${text}` }), signal: page.signal,
+    });
+    sending.catch(() => {});
+    await until(() => asked.length === (text ? 2 : 1));
+    if (text) {
+      asked.at(-1).write(text);
+      await sending;
+    }
+    page.abort();
+    await until(() => asked.at(-1).signal.aborted);
+  }
+  await until(async () => (await listChats(base)).length > 0);
+  assert.deepEqual(await listChats(base), [{ id: 1, title: 'Then Once upon' }]);
+  const { messages } = await (await fetch(`${base}/api/chats/1`)).json();
+  assert.deepEqual(messages.map(({ text }) => text), ['Then Once upon', 'Once upon']);
+  assert.equal(logged.mock.callCount(), 0);
+});
+
+test('a chat that is gone gets no answer', async (t) => {
+  const { answer, asked } = controlledAnswer();
+  const base = await startApp(t, undefined, answer);
+  await assertRefused(await send(base, 'POST', '/api/chat', { message: 'Hello', chatId: 5 }), 404, /no longer exists/);
+  assert.equal(asked.length, 0);
+
+  // Deleted while its answer is being written.
+  let sending = send(base, 'POST', '/api/chat', { message: 'Hello' });
+  await until(() => asked.length === 1);
+  asked[0].write('Hi');
+  asked[0].end();
+  await linesOf(await sending);
+  sending = send(base, 'POST', '/api/chat', { message: 'More', chatId: 1 });
+  await until(() => asked.length === 2);
+  asked[1].write('Hi');
+  await send(base, 'DELETE', '/api/chats/1');
+  asked[1].end();
+  assert.deepEqual((await linesOf(await sending)).at(-1), { error: 'That chat no longer exists.' });
+  assert.deepEqual(await listChats(base), []);
+});
+
+test('stopping Nova ends every running answer', async (t) => {
+  const { answer, asked } = controlledAnswer();
+  const stopping = new AbortController();
+  const base = await startApp(t, undefined, answer, stopping.signal);
+
+  const sending = ['One', 'Two'].map((message) => send(base, 'POST', '/api/chat', { message }));
+  await until(() => asked.length === 2);
+  for (const { write } of asked) write('Once');
+  const answers = await Promise.all(sending);
+  stopping.abort();
+  for (const res of answers) assert.equal((await linesOf(res)).at(-1).end, 'stopped');
+  assert.equal((await listChats(base)).length, 2);
 });
 
 // Runs the real server.js in its own process.
@@ -492,7 +737,7 @@ test('the page lists each message with its reply', async (t) => {
 
   await page.submit('Hello');
   await page.submit('Two\nlines');
-  assert.deepEqual(page.list(), ['Hello', fixedReply, 'Two\nlines', fixedReply]);
+  assert.deepEqual(page.list(), ['Hello', fakeReply, 'Two\nlines', fakeReply]);
   assert.equal(page.message.value, '');
   assert.equal(page.error.textContent, '');
 });
@@ -512,7 +757,7 @@ test('the page shows a refusal and keeps the text', async (t) => {
 
   await page.submit('Hello');
   assert.equal(page.error.textContent, '');
-  assert.deepEqual(page.list(), ['Hello', fixedReply]);
+  assert.deepEqual(page.list(), ['Hello', fakeReply]);
 });
 
 test('the page shows an error when the server cannot be reached', async (t) => {
@@ -529,7 +774,7 @@ test('the page shows an error when the server cannot be reached', async (t) => {
   page.fetch = realFetch;
   await page.submit('Hello');
   assert.equal(page.error.textContent, '');
-  assert.deepEqual(page.list(), ['Hello', fixedReply]);
+  assert.deepEqual(page.list(), ['Hello', fakeReply]);
 });
 
 test('the page shows HTML as plain text', async (t) => {
@@ -573,13 +818,13 @@ test('Enter sends, but not with Shift or while an input method is in use', async
 
   assert.equal(page.press('Enter', { keyCode: 13 }), true);
   await page.sent;
-  assert.deepEqual(page.list(), ['Hello', fixedReply]);
+  assert.deepEqual(page.list(), ['Hello', fakeReply]);
 
   // Holding Enter repeats the key. The repeats neither send nor add a line break.
   assert.equal(page.press('Enter', { repeat: true }), true);
   assert.equal(page.sent, null);
   assert.equal(page.error.textContent, '');
-  assert.deepEqual(page.list(), ['Hello', fixedReply]);
+  assert.deepEqual(page.list(), ['Hello', fakeReply]);
   assert.equal(page.press('Enter', { repeat: true, shiftKey: true }), false);
 });
 
@@ -612,14 +857,14 @@ test('clicking a chat shows its messages, and new ones go there', async (t) => {
   const page = await openPage(t, { base });
 
   await page.open('Second');
-  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.deepEqual(page.list(), ['Second', fakeReply]);
   await page.open('First');
-  assert.deepEqual(page.list(), ['First', fixedReply]);
+  assert.deepEqual(page.list(), ['First', fakeReply]);
   assert.deepEqual(page.items.map((item) => item.className), ['you', 'nova']);
   assert.deepEqual(page.sidebar(), ['Second', 'First *']);
 
   await page.submit('More');
-  assert.deepEqual(page.list(), ['First', fixedReply, 'More', fixedReply]);
+  assert.deepEqual(page.list(), ['First', fakeReply, 'More', fakeReply]);
   const saved = await (await fetch(`${base}/api/chats/${first.id}`)).json();
   assert.equal(saved.messages.length, 4);
 });
@@ -637,7 +882,7 @@ test('New chat starts empty and is saved with its first message', async (t) => {
 
   await page.submit('Second');
   assert.deepEqual(page.sidebar(), ['Second *', 'First']);
-  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.deepEqual(page.list(), ['Second', fakeReply]);
 });
 
 test('reloading the page keeps the open chat', async (t) => {
@@ -649,12 +894,12 @@ test('reloading the page keeps the open chat', async (t) => {
   for (const { hash } of [page.location, { hash: '#1' }]) {
     const reloaded = await openPage(t, { base: page.base, hash });
     const title = hash === '#1' ? 'First' : 'Second';
-    assert.deepEqual(reloaded.list(), [title, fixedReply]);
+    assert.deepEqual(reloaded.list(), [title, fakeReply]);
     assert.ok(reloaded.sidebar().includes(`${title} *`));
   }
   // The Back button changes the address too.
   await page.go('#1');
-  assert.deepEqual(page.list(), ['First', fixedReply]);
+  assert.deepEqual(page.list(), ['First', fakeReply]);
   await page.go('');
   assert.deepEqual(page.list(), []);
 });
@@ -707,7 +952,7 @@ test('a chat that cannot be loaded stays in the address', async (t) => {
   page.fetch = realFetch;
   await page.open('First');
   assert.equal(page.error.textContent, '');
-  assert.deepEqual(page.list(), ['First', fixedReply]);
+  assert.deepEqual(page.list(), ['First', fakeReply]);
 });
 
 // Holds back the requests that match, until release is called.
@@ -734,11 +979,11 @@ test('a reply that arrives after opening another chat stays in its own chat', as
   await page.open('First');
   release();
   await sending;
-  assert.deepEqual(page.list(), ['First', fixedReply]);
+  assert.deepEqual(page.list(), ['First', fakeReply]);
   assert.deepEqual(page.sidebar(), ['Second', 'First *']);
   assert.equal(page.message.value, '');
   await page.open('Second');
-  assert.deepEqual(page.list(), ['Second', fixedReply, 'More', fixedReply]);
+  assert.deepEqual(page.list(), ['Second', fakeReply, 'More', fakeReply]);
 
   // The same from a chat that isn't saved yet, when New chat is pressed.
   await page.newChat();
@@ -767,7 +1012,7 @@ test('the last chat clicked is the one shown', async (t) => {
   await page.open('Second');
   release();
   await slow;
-  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.deepEqual(page.list(), ['Second', fakeReply]);
   assert.deepEqual(page.sidebar(), ['Second *', 'First']);
 });
 
@@ -797,7 +1042,7 @@ test('renames a chat from the sidebar', async (t) => {
   assert.deepEqual(page.asked, ['First']);
   assert.deepEqual(page.sidebar(), ['Second *', 'Plans']);
   assert.deepEqual((await listChats(page.base)).map((chat) => chat.title), ['Second', 'Plans']);
-  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.deepEqual(page.list(), ['Second', fakeReply]);
 });
 
 test('deletes a chat from the sidebar', async (t) => {
@@ -807,7 +1052,7 @@ test('deletes a chat from the sidebar', async (t) => {
   await page.remove('First');
   assert.match(page.asked[0], /First/);
   assert.deepEqual(page.sidebar(), ['Second *']);
-  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.deepEqual(page.list(), ['Second', fakeReply]);
   assert.equal((await listChats(page.base)).length, 1);
 });
 
@@ -875,7 +1120,7 @@ test('a rename that fails to save shows an error that stays', async (t) => {
   release();
   await opening;
   assert.match(page.error.textContent, /couldn't read or save/);
-  assert.deepEqual(page.list(), ['Second', fixedReply]);
+  assert.deepEqual(page.list(), ['Second', fakeReply]);
 
   // A message that was already being sent finishes after it.
   release = holdBack(page, (path) => path === '/api/chat');
@@ -885,7 +1130,7 @@ test('a rename that fails to save shows an error that stays', async (t) => {
   release();
   await sending;
   assert.match(page.error.textContent, /couldn't read or save/);
-  assert.deepEqual(page.list(), ['Second', fixedReply, 'More', fixedReply]);
+  assert.deepEqual(page.list(), ['Second', fakeReply, 'More', fakeReply]);
 });
 
 test('a send error stays when another chat finishes loading', async (t) => {
@@ -908,7 +1153,7 @@ test('a send error stays when another chat finishes loading', async (t) => {
     await opening;
     assert.match(page.error.textContent, /4,000/);
     assert.equal(page.message.value, long);
-    assert.deepEqual(page.list(), loads ? ['First', fixedReply] : []);
+    assert.deepEqual(page.list(), loads ? ['First', fakeReply] : []);
 
     // Opening a chat is the next action, so it clears the error.
     page.fetch = realFetch;
@@ -943,7 +1188,7 @@ test('a new chat opens even if another chat changes while its first message is s
     release();
     await sending;
     assert.equal(page.location.hash, '#3', change);
-    assert.deepEqual(page.list(), ['Third', fixedReply]);
+    assert.deepEqual(page.list(), ['Third', fakeReply]);
     assert.deepEqual(page.sidebar(), ['Third *', 'Second', ...(change === 'rename' ? ['Plans'] : [])]);
     assert.equal(page.message.value, '');
     assert.equal(page.error.textContent, '');
@@ -988,14 +1233,14 @@ test('nothing is sent to a chat that failed to load, until it loads', async (t) 
   await page.newChat();
   assert.equal(page.error.textContent, '');
   await page.submit('Third');
-  assert.deepEqual(page.list(), ['Third', fixedReply]);
+  assert.deepEqual(page.list(), ['Third', fakeReply]);
 
   await page.open('First');
   repair();
   await page.open('First');
   assert.equal(page.error.textContent, '');
   await page.submit('More');
-  assert.deepEqual(page.list(), ['First', fixedReply, 'More', fixedReply]);
+  assert.deepEqual(page.list(), ['First', fakeReply, 'More', fakeReply]);
 });
 
 test('nothing is sent when the open chat fails to load again after a rename', async (t) => {
@@ -1020,5 +1265,5 @@ test('sending still works when only the list of chats fails to load', async (t) 
 
   await page.submit('More');
   assert.equal(page.error.textContent, '');
-  assert.deepEqual(page.list(), ['First', fixedReply, 'More', fixedReply]);
+  assert.deepEqual(page.list(), ['First', fakeReply, 'More', fakeReply]);
 });
